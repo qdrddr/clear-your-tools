@@ -20,13 +20,13 @@ authors = [
 requires-python = ">=3.13,<4.0"
 dependencies = [
     "cyt-indexer-sdk==2.17.6",
-    "pydantic==2.12.5",
-    "typing_extensions==4.15.0",
-    "python-dotenv==1.2.2",
-    "pyyaml==6.0.3",
-    "keyring==25.6.0",
+    "pydantic==2.14.4",
+    "typing_extensions==4.16.0",
+    "python-dotenv==1.2.4",
+    "pyyaml==6.0.4",
+    "keyring==25.7.0",
     "uuid7==0.1.0",
-    "zipp==4.1.0",
+    "zipp==4.1.2",
 ]
 
 [project.urls]
@@ -42,22 +42,22 @@ codex = []
 cursor = []
 agents = ["clear-your-tools[claude,codex,cursor]"]
 proxy = [
-    "httpx==0.28.1",
-    "uvicorn==0.48.0",
-    "starlette==1.3.1",
+    "httpx==0.29.0",
+    "uvicorn==0.54.0",
+    "starlette==1.10.0",
     "hypercorn==0.18.0",
     "h2==4.4.1",
 ]
 pruners = [
-    "litellm==1.94.0",
+    "litellm==1.111.0",
 ]
 cyt-mcp = [
     "cyt-indexer-sdk==2.17.6",
-    "fastmcp==3.4.5",
-    "httpx==0.28.1",
-    "uvicorn==0.48.0",
-    "starlette==1.3.1",
-    "pyyaml==6.0.3",
+    "fastmcp==4.2.6",
+    "httpx==0.29.0",
+    "uvicorn==0.54.0",
+    "starlette==1.10.0",
+    "pyyaml==6.0.4",
 ]
 all = [
     "clear-your-tools[agents,proxy,pruners,cyt-mcp]",
@@ -72,7 +72,7 @@ cyt-bm25-prune = "cyt.pruners.bm25:main"
 cyt-mcp = "cyt_mcp.cli_router:main"
 
 [build-system]
-requires = ["hatchling==1.31.0"]
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
@@ -123,66 +123,66 @@ exclude = [
 [dependency-groups]
 # Development tools (linters, type-checkers) and utilities
 dev = [
-    "prek==0.4.3",
+    "prek==0.5.12",
     "cpplint==2.0.2",
-    "click==8.3.3",
+    "click==8.5.1",
     "detect-secrets==1.5.0",
-    "pytest==9.0.3",
+    "pytest==9.2.0",
     "pytest-cov==7.1.0",
     "pytest-dependency==0.6.1",
-    "pytest-durations==1.6.2",
+    "pytest-durations==1.11.0",
     "pytest-xdist==3.8.0",
-    "python-semantic-release==10.6.1",
-    "mypy==2.1.0",
-    "ruff==0.15.14",
-    "setuptools==83.0.0",
-    "types-psutil==7.2.2.20260518",
-    "ty==0.0.74",
-    "basedpyright==1.39.6",
-    "ast-grep-cli==0.41.0",
+    "python-semantic-release==10.7.0",
+    "mypy==2.4.1",
+    "ruff==0.17.6",
+    "setuptools==84.2.1",
+    "types-psutil==7.2.2.20261122",
+    "ty==0.0.112",
+    "basedpyright==1.40.2",
+    "ast-grep-cli==0.51.3",
 ]
 
 # Test stack and utilities
 test = [
-    "aiohttp==3.14.3",
-    "pytest==9.0.3",
+    "aiohttp==3.14.5",
+    "pytest==9.2.0",
     "pytest-cov==7.1.0",
-    "pytest-mock==3.15.1",
+    "pytest-mock==3.17.0",
     "pytest-xdist==3.8.0",
     "pytest-timeout==2.4.0",
-    "pytest-asyncio==1.4.0",
-    "mypy==2.1.0",
-    "httpx==0.28.1",
-    "uvicorn==0.48.0",
-    "starlette==1.3.1",
+    "pytest-asyncio==1.5.0",
+    "mypy==2.4.1",
+    "httpx==0.29.0",
+    "uvicorn==0.54.0",
+    "starlette==1.10.0",
     "hypercorn==0.18.0",
     "h2==4.4.1",
     "uuid7==0.1.0",
-    "litellm==1.94.0",
-    "fastmcp==3.4.5",
-    "pytest-bdd==8.1.0",
-    "gherkin-official==40.0.0",
+    "litellm==1.111.0",
+    "fastmcp==4.2.6",
+    "pytest-bdd==9.0.1",
+    "gherkin-official==43.0.0",
 ]
 
 [tool.uv]
 package = true
 default-groups = ["dev", "test"]
 override-dependencies = [
-    "gherkin-official==40.0.0",
+    "gherkin-official==43.0.0",
     # Snyk: SNYK-PYTHON-GITPYTHON-* (command injection, arg injection, secret leak, config injection)
-    "gitpython==3.1.57",
+    "gitpython==3.2.1",
     # Snyk: SNYK-PYTHON-URLLIB3-* (proxy auth leak, open redirect)
-    "urllib3==2.7.0",
+    "urllib3==2.8.0",
     # Snyk: SNYK-PYTHON-REQUESTS-* (verify bypass, .netrc leak, insecure temp file)
     "requests==2.34.2",
     # Snyk: SNYK-PYTHON-IDNA-16769942 (ReDoS)
-    "idna==3.18",
+    "idna==3.20",
     # Snyk: SNYK-PYTHON-ZIPP-7430899 (infinite loop)
-    "zipp==4.1.0",
+    "zipp==4.1.2",
     # Snyk: SNYK-PYTHON-SETUPTOOLS-* (ReDoS, code injection, directory traversal)
-    "setuptools==83.0.0",
+    "setuptools==84.2.1",
     # Snyk: SNYK-PYTHON-CRYPTOGRAPHY-* (security fixes in 50.x)
-    "cryptography==50.0.0",
+    "cryptography==50.0.2",
 ]
 
 [tool.uv.sources]
@@ -310,6 +310,8 @@ filterwarnings = [
 ]
 addopts = "-q -m 'not integration and not paid and not qa and not runtime'"
 asyncio_mode = "auto"
+# Keep the pre-1.5 behaviour explicitly (pytest-asyncio 1.5 deprecates leaving it unset).
+asyncio_default_fixture_loop_scope = "fixture-scope"
 
 [tool.coverage.run]
 source = ["src/cyt"]
@@ -324,7 +326,7 @@ exclude_lines = [
 ]
 
 [tool.codespell]
-skip = "sdk/typescript/package-lock.json,postman/**,sdk/rust/cyt-indexer/cyt-indexer.cdx.json,sdk/rust/cyt-indexer/cyt-indexer.snyk.json"
+skip = "package-lock.json,sdk/typescript/package-lock.json,postman/**,sdk/rust/cyt-indexer/cyt-indexer.cdx.json,sdk/rust/cyt-indexer/cyt-indexer.snyk.json"
 ignore-words-list = [
     "fallow",
     "Bui",
@@ -333,4 +335,9 @@ ignore-words-list = [
     # Porter-stem example and inheritance term in cyt-mcp catalog fixtures
     "cach",
     "implementors",
+    # Python async-generator method (AsyncGenerator.asend) in cyt_mcp/oauth.py
+    "asend",
 ]
+# Localized (German) Windows netstat output used as a parser fixture in
+# src/tests/unit/test_xplat_process.py (mirrored in typos.toml extend-ignore-re).
+ignore-regex = "Aktive Verbindungen|Lokale Adresse"

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from cyt import __version__
+from cyt.cli.exit import INTERRUPTED_EXIT_CODE
 from cyt.config import (
     default_reverse_port,
     load_config,
@@ -24,7 +25,6 @@ from cyt.config import (
     stats_rollup_on_query,
 )
 from cyt.proxy.setup_wizard import normalize_upstream_kind
-from cyt.proxy.transport import INTERRUPTED_EXIT_CODE, run_async_cli
 from cyt.pruners.remote import PrunerSettingsCache
 
 if TYPE_CHECKING:
@@ -387,23 +387,39 @@ def _build_parser() -> argparse.ArgumentParser:
             help="Print skills/pruning pipelines and required API key resolution (no hook I/O)",
         )
 
+    # Shared by ``cyt hook`` and its agent subcommands. Every option defaults to SUPPRESS: a
+    # subparser default would otherwise reset what the parent parsed, so
+    # ``cyt hook --uninstall cursor`` ran setup and ``--workspace`` before the agent was lost.
+    # Callers read them with ``getattr(args, name, default)``.
     hook_uninstall_parent = argparse.ArgumentParser(add_help=False)
     hook_uninstall_parent.add_argument(
         "--uninstall",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Remove CYT hooks and restore migrated MCP configs (user and workspace)",
     )
     hook_uninstall_parent.add_argument(
         "--uninstall-workspace",
         action="store_true",
+        default=argparse.SUPPRESS,
         help="Restore workspace-scoped agent MCP configs from cyt backend defs only",
+    )
+    hook_uninstall_parent.add_argument(
+        "--yes",
+        "-y",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "Non-interactive: accept prompts that rewrite agent MCP configs (backend "
+            "migration) when stdin is not a terminal"
+        ),
     )
     from cyt.hook.workspace_resolution import absolute_workspace_arg
 
     hook_uninstall_parent.add_argument(
         "--workspace",
         type=absolute_workspace_arg,
-        default=None,
+        default=argparse.SUPPRESS,
         metavar="PATH",
         help=(
             "Full absolute consumer project root for workspace setup (.vscode CYT_WORKSPACE). "
@@ -652,6 +668,40 @@ def _register_foreground_proxy(
     atexit.register(remove_proxy_entries, ports={port})
 
 
+def _require_free_proxy_port(port: int) -> None:
+    """Exit with an actionable message when *port* cannot be bound.
+
+    Runs before the runtime registry is touched: registering first would overwrite, and at
+    exit delete, the entry of a proxy that is already serving on this port.
+    """
+    from cyt.launch.proxy_guard import (
+        _is_cyt_health,
+        _proxy_health,
+        find_available_port,
+        is_port_in_use,
+    )
+
+    if not is_port_in_use(port):
+        return
+    if _is_cyt_health(_proxy_health(port)):
+        reason = f"a cyt proxy is already running on port {port}"
+    else:
+        reason = f"port {port} is in use by another program or reserved by the system"
+    lines = [f"cyt proxy: cannot listen on 127.0.0.1:{port}: {reason}."]
+    try:
+        free_port = find_available_port(port + 1)
+    except SystemExit:
+        free_port = None
+    if free_port is not None:
+        lines.append(f"Try another port, for example: cyt proxy --port {free_port}")
+    if sys.platform == "win32":
+        lines.append(
+            "On Windows the port may sit in an excluded range (WinError 10013); list them "
+            "with: netsh int ipv4 show excludedportrange protocol=tcp",
+        )
+    raise SystemExit("\n".join(lines))
+
+
 def _run_proxy_command(args: argparse.Namespace) -> None:
     if getattr(args, "upstream_kind", None) is not None and getattr(args, "upstream", None) is None:
         raise SystemExit("--upstream-kind requires --upstream")
@@ -732,12 +782,16 @@ def _run_proxy_command(args: argparse.Namespace) -> None:
         str(args.ssl_certfile) if args.ssl_certfile is not None else http2_settings["ssl_certfile"]
     )
 
+    _require_free_proxy_port(runtime.port)
     _register_foreground_proxy(
         port=runtime.port,
         config_path=args.config,
         debug=bool(args.debug or args.debug_dry_run),
         debug_dry_run=bool(args.debug_dry_run),
     )
+
+    # Imported here so commands that never serve work without the [proxy] extra.
+    from cyt.proxy.transport import run_async_cli
 
     run_async_cli(
         run_reverse_server(
@@ -787,10 +841,11 @@ def _run_hook_uninstall_command(args: argparse.Namespace) -> None:
         if isinstance(hook_cmd, str) and hook_cmd in ("cursor", "claude", "codex")
         else None
     )
+    workspace = getattr(args, "workspace", None)
     if getattr(args, "uninstall_workspace", False):
-        run_hook_uninstall_workspace(agents=agents)
+        run_hook_uninstall_workspace(agents=agents, workspace=workspace)
         return
-    run_hook_uninstall(agents=agents)
+    run_hook_uninstall(agents=agents, workspace=workspace)
 
 
 def _run_hook_daemon_command(args: argparse.Namespace) -> None:
@@ -843,6 +898,7 @@ def _run_hook_setup_command(args: argparse.Namespace) -> None:
         agents=_hook_agents_for_command(hook_cmd),
         prevent_hallucinations=bool(getattr(args, "prevent_hallucinations", False)),
         workspace=getattr(args, "workspace", None),
+        assume_yes=bool(getattr(args, "yes", False)),
     )
 
 
@@ -876,6 +932,9 @@ def _run_hook_command(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    from cyt.proxy.tls_trust import inject_system_trust
+
+    inject_system_trust()
     try:
         _main_impl()
     except KeyboardInterrupt:

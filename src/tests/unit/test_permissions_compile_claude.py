@@ -12,7 +12,13 @@ def test_compile_claude_permissions_formats_entries() -> None:
         skills=SkillsPermissions(deny=("noisy-skill",), allow=()),
     )
     compiled = compile_claude_permissions(effective)
-    assert compiled["deny"] == [
+    # Gateway-qualified forms (mcp__cyt-mcp*__<server>_<tool>) are emitted alongside.
+    direct = [
+        entry
+        for entry in compiled["deny"]
+        if not entry.startswith(("mcp__cyt-mcp", "mcp__cyt_mcp"))
+    ]
+    assert direct == [
         "mcp__jcodemunch",
         "mcp__fff__find_files",
         "mcp__ctx__*",

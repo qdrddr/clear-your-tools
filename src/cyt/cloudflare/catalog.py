@@ -9,7 +9,11 @@ import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import urlparse
 
+import httpx
+
+from cyt.cloudflare import mcp as cf_mcp
 from cyt.cloudflare.catalog_disk import (
     normalize_cloudflare_url_slug,
     raw_catalog_content_hash,
@@ -18,8 +22,6 @@ from cyt.cloudflare.catalog_disk import (
 )
 from cyt.cloudflare.mcp import (
     cloudflare_portal_base_url,
-    fetch_cloudflare_tools_list_async,
-    fetch_portal_list_servers_async,
     filter_excluded_cloudflare_tools,
 )
 from cyt.cloudflare.runtime import (
@@ -133,11 +135,30 @@ def _apply_catalog_to_state(
     return filtered
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def portal_url_allows_credentials(portal_url: str) -> bool:
+    """CF Access credentials go only to https portals (plain http: loopback only)."""
+    parsed = urlparse(str(portal_url or "").strip())
+    if parsed.scheme == "https":
+        return bool(parsed.hostname)
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
 def _resolve_access_credentials(
     config: dict[str, Any],
     *,
     allow_prompt: bool,
 ) -> tuple[str | None, str | None]:
+    portal_url = tools_hook_cloudflare_url(config)
+    if portal_url and not portal_url_allows_credentials(portal_url):
+        # Checked before any credential lookup so the secret never leaves in cleartext.
+        logger.warning(
+            "cloudflare portal URL %s is not https; CF Access credentials are not sent",
+            portal_url,
+        )
+        return None, None
     client_id_var = tools_hook_cloudflare_access_client_id_var(config)
     secret_var = tools_hook_cloudflare_access_client_secret_var(config)
     client_id, _ = resolve_credential(client_id_var, allow_prompt=allow_prompt)
@@ -155,25 +176,77 @@ def _fetch_catalog_from_network(
     if not portal_url or not client_id or not client_secret:
         raise ValueError("cloudflare portal URL or CF Access credentials missing")
     cache_key = _cache_key_for_config(config)
-    tools = asyncio.run(
-        fetch_cloudflare_tools_list_async(
+    tools, servers = asyncio.run(
+        _fetch_tools_and_servers_async(
             portal_url=portal_url,
             client_id=client_id,
             client_secret=client_secret,
         ),
     )
+    if servers is not None:
+        try:
+            refresh_server_health(slug=cache_key.slug, servers=servers, config=config)
+        except Exception as exc:
+            # Health is best effort: a bad record must not discard the fetched catalog.
+            logger.warning("cloudflare server health refresh failed: %s", exc)
+    return tools
+
+
+async def _fetch_tools_and_servers_async(
+    *,
+    portal_url: str,
+    client_id: str,
+    client_secret: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]] | None]:
+    """``tools/list`` then ``portal_list_servers`` on one MCP session, ended with DELETE.
+
+    Server health is best effort: ``None`` when ``portal_list_servers`` fails.
+    """
+    base_url = cloudflare_portal_base_url(portal_url)
+    if not base_url:
+        raise ValueError("cloudflare portal URL is not configured")
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        headers=cf_mcp._access_headers(client_id, client_secret),
+        timeout=httpx.Timeout(60.0, connect=10.0),
+    ) as client:
+        session_id, _init_result = await cf_mcp._initialize_session(client)
+        try:
+            await cf_mcp._notify_initialized(client, session_id=session_id)
+            tools = cf_mcp.normalize_cloudflare_tools(
+                await cf_mcp._tools_list(client, session_id=session_id),
+            )
+            servers = await _portal_list_servers_on_session(client, session_id=session_id)
+        finally:
+            await _end_mcp_session(client, session_id=session_id)
+    logger.debug("cloudflare MCP tools/list fetched count=%d", len(tools))
+    return tools, servers
+
+
+async def _portal_list_servers_on_session(
+    client: httpx.AsyncClient,
+    *,
+    session_id: str,
+) -> list[dict[str, Any]] | None:
     try:
-        servers = asyncio.run(
-            fetch_portal_list_servers_async(
-                portal_url=portal_url,
-                client_id=client_id,
-                client_secret=client_secret,
-            ),
+        result = await cf_mcp._tools_call(
+            client,
+            session_id=session_id,
+            name="portal_list_servers",
+            arguments={},
         )
-        refresh_server_health(slug=cache_key.slug, servers=servers, config=config)
+        return cf_mcp.parse_portal_list_servers_result(result)
     except Exception as exc:
         logger.warning("cloudflare portal_list_servers failed: %s", exc)
-    return tools
+        return None
+
+
+async def _end_mcp_session(client: httpx.AsyncClient, *, session_id: str) -> None:
+    """Streamable-HTTP session teardown; the portal may not support it, so ignore errors."""
+    try:
+        await client.delete("/mcp", headers={"mcp-session-id": session_id})
+    except httpx.HTTPError as exc:
+        logger.debug("cloudflare MCP session DELETE failed: %s", exc)
 
 
 def _write_catalog_disk(

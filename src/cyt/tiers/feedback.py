@@ -2,8 +2,21 @@
 
 from __future__ import annotations
 
+import logging
+import sqlite3
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
+
+# Tier learning is best effort: a locked or unreadable tier_state.db (second process,
+# network/OneDrive path, AV scan on Windows) must not fail the hook or proxy request,
+# but it must not disappear silently either.
+_FEEDBACK_ERRORS = (sqlite3.Error, OSError)
+
+
+def _log_feedback_failure(what: str) -> None:
+    logger.warning("tier feedback (%s) not recorded", what, exc_info=True)
 
 
 def record_tools_injected_feedback(
@@ -34,8 +47,8 @@ def record_tools_injected_feedback(
             tracked_tools,
             cfg,
         )
-    except Exception:
-        return
+    except _FEEDBACK_ERRORS:
+        _log_feedback_failure("tools injected")
 
 
 def record_tool_attempt_feedback(
@@ -91,8 +104,8 @@ def record_tool_attempt_feedback(
             success=success,
             optional_used=optional,
         )
-    except Exception:
-        return
+    except _FEEDBACK_ERRORS:
+        _log_feedback_failure("tool attempt")
 
 
 def record_tool_used_feedback(
@@ -136,8 +149,8 @@ def record_skills_injected_feedback(
             matches,
             config,
         )
-    except Exception:
-        return
+    except _FEEDBACK_ERRORS:
+        _log_feedback_failure("skills injected")
 
 
 def _skill_paths_from_skills_md(skills_final_md: str) -> list[str]:
@@ -186,8 +199,8 @@ def record_skills_injected_feedback_from_md(
         return
     try:
         _record_skill_injection_paths(paths, config)
-    except Exception:
-        return
+    except _FEEDBACK_ERRORS:
+        _log_feedback_failure("skills injected")
 
 
 def record_skill_used_feedback(
@@ -222,8 +235,8 @@ def record_skill_used_feedback(
             canonical_id,
             config=config,
         )
-    except Exception:
-        return
+    except _FEEDBACK_ERRORS:
+        _log_feedback_failure("skill used")
 
 
 def _optional_properties_used(args: dict[str, Any] | None) -> bool:

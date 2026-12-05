@@ -6,6 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+from cyt_client.agent_home import relocate_agent_home_path
+
 HookAgentName = Literal["claude", "codex", "cursor"]
 
 GLOBAL_CONFIG_PATH = Path("~/.config/cyt/config.yaml")
@@ -47,6 +49,11 @@ WORKSPACE_AGENT_MCP_PATHS: dict[str, str] = {
 
 def _expand(path: Path) -> Path:
     return path.expanduser()
+
+
+def _expand_agent_user_path(path: Path) -> Path:
+    """Expand a user agent config path; ``CLAUDE_CONFIG_DIR`` / ``CODEX_HOME`` move the defaults."""
+    return relocate_agent_home_path(path) or path.expanduser()
 
 
 def is_user_profile_root(path: Path) -> bool:
@@ -97,13 +104,15 @@ class CytInstallScope:
         return self.user_hooks_path(agent)
 
     def user_hooks_path(self, agent: HookAgentName) -> Path:
-        return _expand(GLOBAL_HOOKS_PATHS[agent])
+        return _expand_agent_user_path(GLOBAL_HOOKS_PATHS[agent])
 
     def global_agent_mcp_path(self, agent: str) -> Path:
         return self.user_agent_mcp_path(agent)
 
     def user_agent_mcp_path(self, agent: str) -> Path:
-        return _expand(GLOBAL_AGENT_MCP_PATHS.get(agent, GLOBAL_AGENT_MCP_PATHS["cursor"]))
+        return _expand_agent_user_path(
+            GLOBAL_AGENT_MCP_PATHS.get(agent, GLOBAL_AGENT_MCP_PATHS["cursor"]),
+        )
 
     def global_server_defs_path(self, agent: str) -> Path:
         return self.user_server_defs_path(agent)

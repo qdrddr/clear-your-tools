@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/qdrddr/clear-your-tools/sdk/go/v2/moduleversion"
@@ -129,29 +130,26 @@ func TestResolveTripletUsesEnv(t *testing.T) {
 	}
 }
 
-func TestCopyArtifactsStaticOnlyWindows(t *testing.T) {
-	src := t.TempDir()
-	dest := t.TempDir()
-	triplet := "x86_64-pc-windows-msvc"
+// On Windows libcyt_indexer.a is only an import library for cyt_indexer.dll, so a
+// static-only install would link programs that cannot start; it must be refused
+// before anything is copied or removed.
+func TestCopyArtifactsStaticOnlyWindowsRejected(t *testing.T) {
+	for _, triplet := range []string{"x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"} {
+		src := t.TempDir()
+		dest := t.TempDir()
+		writeFiles(t, src, "cyt_indexer.dll", "cyt_indexer.dll.lib", "libcyt_indexer.a", "cyt_indexer.h")
+		writeFiles(t, dest, "cyt_indexer.dll") // an existing working install
 
-	for name, content := range map[string]string{
-		"cyt_indexer.dll":     "shared",
-		"cyt_indexer.dll.lib": "import",
-		"cyt_indexer.h":       "header",
-	} {
-		if err := os.WriteFile(filepath.Join(src, name), []byte(content), 0o644); err != nil {
-			t.Fatal(err)
+		err := copyArtifacts(src, dest, triplet, true)
+		if err == nil || !strings.Contains(err.Error(), "-static-only is not supported") {
+			t.Fatalf("%s: copyArtifacts static-only err = %v", triplet, err)
 		}
-	}
-
-	if err := copyArtifacts(src, dest, triplet, true); err != nil {
-		t.Fatal(err)
-	}
-	if !hasNativeLibs(dest, triplet) {
-		t.Fatal("expected import lib to satisfy static-only Windows install")
-	}
-	if _, err := os.Stat(filepath.Join(dest, "cyt_indexer.dll")); !os.IsNotExist(err) {
-		t.Fatal("shared dll should be omitted with staticOnly")
+		if !fileExists(filepath.Join(dest, "cyt_indexer.dll")) {
+			t.Fatalf("%s: rejected static-only run must not remove the DLL", triplet)
+		}
+		if fileExists(filepath.Join(dest, "libcyt_indexer.a")) {
+			t.Fatalf("%s: rejected static-only run must not install the import library alone", triplet)
+		}
 	}
 }
 

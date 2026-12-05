@@ -3,15 +3,16 @@
 from __future__ import annotations
 
 import os
+import secrets
 import signal
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal, TextIO
 
@@ -38,6 +39,7 @@ from cyt.launch.proxy_guard import (
     LOCAL_HOST,
     STARTUP_POLL_SECONDS,
     STARTUP_TIMEOUT_SECONDS,
+    is_cyt_health,
     is_port_in_use,
 )
 from cyt.launch.secrets import CYT_SKIP_KEYRING_ENV, resolve_hook_daemon_child_env
@@ -45,6 +47,7 @@ from cyt.mcpc.readiness import report_mcpc_hook_readiness
 from cyt.platform.compat import is_windows
 from cyt.runtime_registry import (
     find_hook_daemon_entry_for_port,
+    find_runtime_entry_for_port,
     read_hook_daemon_entries,
     read_hook_daemon_pidfile,
     remove_hook_daemon_entries,
@@ -61,10 +64,16 @@ HookDaemonOutcome = Literal["reused", "spawned", "already_running"]
 _lifecycle_lock_state = threading.local()
 _DAEMON_LOCK_POLL_SECONDS = 0.2
 _DAEMON_LOCK_TIMEOUT_SECONDS = 120.0
+# A registry entry is written after its process started; allow for clock granularity.
+_REGISTRY_START_SLACK_SECONDS = 5.0
+# Graceful stop (Windows): how long the shutdown request and the exit may take before the
+# hard kill. The exit includes the atexit tier flush.
+_GRACEFUL_SHUTDOWN_REQUEST_TIMEOUT_SECONDS = 1.0
+_GRACEFUL_SHUTDOWN_WAIT_SECONDS = 8.0
 
 
 @contextmanager
-def _defer_sigint() -> Iterator[None]:
+def _defer_sigint() -> Generator[None]:
     """Ignore Ctrl+C while stopping daemons so console/taskkill noise cannot abort restart."""
     previous = signal.getsignal(signal.SIGINT)
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -75,9 +84,11 @@ def _defer_sigint() -> Iterator[None]:
 
 
 def _hook_daemon_spawn_kwargs() -> dict[str, Any]:
-    """Return ``Popen`` kwargs that detach hook daemon children on Windows."""
+    """Return ``Popen`` kwargs that detach hook daemon children from the caller."""
     if not is_windows():
-        return {}
+        # Own session and process group: Ctrl+C or a process-group kill aimed at the
+        # caller (hook runner timeout, terminal hangup) must not take the daemon down.
+        return {"start_new_session": True}
     flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", None)
     if create_no_window is not None:
@@ -104,7 +115,7 @@ def _write_daemon_lock_holder(handle: TextIO) -> None:
 
 
 @contextmanager
-def _daemon_lifecycle_lock(*, command: str = "daemon") -> Iterator[None]:
+def _daemon_lifecycle_lock(*, command: str = "daemon") -> Generator[None]:
     """Serialize hook daemon stop/start/restart across processes."""
     if getattr(_lifecycle_lock_state, "held", False):
         yield
@@ -268,6 +279,7 @@ def _write_pidfile(
     reused: bool,
     mode: str,
     credentials_injected: bool = False,
+    shutdown_token: str | None = None,
 ) -> None:
     upsert_hook_daemon_entry(
         port=port,
@@ -276,7 +288,17 @@ def _write_pidfile(
         reused=reused,
         mode=mode,
         credentials_injected=credentials_injected,
+        shutdown_token=shutdown_token,
     )
+
+
+def _new_shutdown_token() -> str | None:
+    """Random token for the daemon's ``/hook/shutdown`` route (Windows only).
+
+    POSIX keeps stopping daemons with SIGTERM, which uvicorn already handles gracefully; a
+    windowless Windows daemon cannot receive console signals, so it is asked over loopback.
+    """
+    return secrets.token_urlsafe(32) if is_windows() else None
 
 
 def _remove_pidfile() -> None:
@@ -337,8 +359,10 @@ def _spawn_hook_server(
     config_path: Path | None,
     verbose: bool,
     extra_env: dict[str, str] | None = None,
+    shutdown_token: str | None = None,
 ) -> subprocess.Popen[Any]:
     from cyt.hook.cli_invocation import build_hook_spawn_command, detect_hook_cli_invocation
+    from cyt.hook.daemon_client import HOOK_SHUTDOWN_TOKEN_ENV
 
     cmd = build_hook_spawn_command(
         port=port,
@@ -352,9 +376,13 @@ def _spawn_hook_server(
     child_env[CYT_HOOK_DAEMON_CHILD_ENV] = "1"
     if extra_env:
         child_env.update(extra_env)
+    child_env.pop(HOOK_SHUTDOWN_TOKEN_ENV, None)
+    if shutdown_token:
+        child_env[HOOK_SHUTDOWN_TOKEN_ENV] = shutdown_token
     _log(verbose, f"hook daemon: spawning {' '.join(cmd)}")
     return subprocess.Popen(
         cmd,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=None if verbose else subprocess.DEVNULL,
         env=child_env,
@@ -411,33 +439,113 @@ def _fast_terminate_pid(pid: int) -> bool:
     return not _pid_alive(pid)
 
 
+def _port_serves_cyt(port: int) -> bool:
+    """True when ``/health`` on *port* identifies a CYT server."""
+    return is_cyt_health(fetch_cyt_health(port))
+
+
+def _pid_predates_entry(entry: dict[str, Any], pid: int) -> bool:
+    """True when *pid* was already running when registry *entry* was recorded."""
+    recorded = entry.get("started_at")
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    try:
+        recorded_at = datetime.fromisoformat(recorded)
+    except ValueError:
+        return False
+    from cyt.platform.process import process_start_time
+
+    started = process_start_time(pid)
+    if started is None:
+        return False
+    if recorded_at.tzinfo is None:
+        recorded_at = recorded_at.replace(tzinfo=UTC)
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return started <= recorded_at + timedelta(seconds=_REGISTRY_START_SLACK_SECONDS)
+
+
+def registry_pid_is_ours(entry: dict[str, Any], pid: int) -> bool:
+    """Guard against PID reuse: True only when *pid* is still the process *entry* recorded.
+
+    ``pid.json`` survives crashes and reboots, so a recorded PID may now belong to an
+    unrelated process. Accept it only when it runs a CYT proxy command line, or when it
+    started before the entry was written (a reused PID always starts later).
+    """
+    return _process_matches_cyt_proxy(pid) or _pid_predates_entry(entry, pid)
+
+
+# Backward-compatible private name.
+_registry_pid_is_ours = registry_pid_is_ours
+
+
+def _listener_is_cyt(port: int, pid: int) -> bool:
+    """True when listener *pid* on *port* is a CYT server even without a ``/health`` answer."""
+    if _process_matches_cyt_proxy(pid):
+        return True
+    # The start-time fallback only vouches for the PID the entry recorded: an older,
+    # long-running app that bound the port after a CYT crash must not pass.
+    entry = find_runtime_entry_for_port(port)
+    return entry is not None and entry.get("pid") == pid and _pid_predates_entry(entry, pid)
+
+
+def _cyt_listener_pids(port: int, listeners: list[int], verdicts: dict[int, bool]) -> list[int]:
+    """Return the *listeners* verified as CYT, caching per-PID verdicts in *verdicts*."""
+    ours: list[int] = []
+    for pid in listeners:
+        if pid not in verdicts:
+            verdicts[pid] = _listener_is_cyt(port, pid)
+        if verdicts[pid]:
+            ours.append(pid)
+    return ours
+
+
 def _fast_kill_port_listeners(port: int, *, verbose: bool, timeout: float = 2.0) -> bool:
-    """Kill listeners on *port* without HTTP health probes."""
+    """Kill CYT listeners on *port*; a listener that is not CYT is never touched.
+
+    Returns True when the port ends up free of listeners.
+    """
+    if not is_port_in_use(port):
+        return True
     deadline = time.monotonic() + timeout
+    verdicts: dict[int, bool] = {}
+    if _port_serves_cyt(port):
+        # ``/health`` vouches for whoever is listening right now.
+        verdicts.update(dict.fromkeys(_find_listen_pids(port), True))
     killed = False
     while time.monotonic() < deadline:
         listeners = _find_listen_pids(port)
-        if not listeners and not is_port_in_use(port):
-            return killed or True
-        for listener in listeners:
+        if not listeners:
+            if not is_port_in_use(port):
+                return True
+            time.sleep(STARTUP_POLL_SECONDS)
+            if not _find_listen_pids(port):
+                # Bound, but no discoverable owner: nothing to verify or kill.
+                return not is_port_in_use(port)
+            continue
+        ours = _cyt_listener_pids(port, listeners, verdicts)
+        if not ours:
+            _log(
+                verbose,
+                f"hook daemon: port {port} is held by non-cyt pid(s) "
+                f"{', '.join(str(pid) for pid in listeners)}; leaving them alone",
+            )
+            return False
+        for listener in ours:
             if _fast_terminate_pid(listener):
                 killed = True
                 _log(verbose, f"hook daemon: killed listener pid={listener} port={port}")
-        if not listeners and is_port_in_use(port):
-            time.sleep(STARTUP_POLL_SECONDS)
-            if not _find_listen_pids(port):
-                return True
         time.sleep(STARTUP_POLL_SECONDS)
     return killed and not is_port_in_use(port)
 
 
 def _force_kill_port_listeners(port: int, *, verbose: bool, timeout: float = 5.0) -> bool:
-    """Kill every listener on *port* until it is free or *timeout* expires."""
+    """Kill every CYT listener on *port* until it is free or *timeout* expires."""
     return _fast_kill_port_listeners(port, verbose=verbose, timeout=min(timeout, 3.0))
 
 
 def _stop_hook_port(port: int, *, verbose: bool, timeout: float = 2.0) -> bool:
-    """Stop a hook server or other listener on *port*."""
+    """Stop a hook server or other CYT listener on *port*."""
     if hook_port_is_live(port):
         return _stop_hook_server_on_port(
             port,
@@ -451,7 +559,7 @@ def _stop_hook_port(port: int, *, verbose: bool, timeout: float = 2.0) -> bool:
 
 
 def _ensure_spawn_port_available(port: int, *, verbose: bool) -> None:
-    """Stop any listener on *port* and wait until it is free to bind."""
+    """Stop any CYT listener on *port* and wait until it is free to bind."""
     _fast_kill_port_listeners(port, verbose=verbose, timeout=2.0)
     _wait_for_port_free(port, timeout=2.0)
 
@@ -680,6 +788,11 @@ def _run_foreground_daemon(
         resolve_credentials=False,
     )
     http2_settings = proxy_http2_settings(runtime.config)
+    shutdown_token = _new_shutdown_token()
+    if shutdown_token:
+        from cyt.hook.http_server import set_shutdown_token
+
+        set_shutdown_token(shutdown_token)
     _write_pidfile(
         port=spawn_port,
         hook_url=hook_url_for_port(spawn_port),
@@ -687,6 +800,7 @@ def _run_foreground_daemon(
         reused=False,
         mode=mode,
         credentials_injected=bool(extra_env),
+        shutdown_token=shutdown_token,
     )
     _schedule_warm_caches(runtime.config)
     _log(verbose, f"hook daemon: serving foreground on port {spawn_port}")
@@ -732,6 +846,7 @@ def _spawn_background_daemon(
 ) -> HookDaemonStartResult:
     spawn_attempts = 2 if force_spawn else 1
     process: subprocess.Popen[Any] | None = None
+    shutdown_token = _new_shutdown_token()
     for attempt in range(spawn_attempts):
         if attempt:
             _ensure_spawn_port_available(spawn_port, verbose=verbose)
@@ -740,6 +855,7 @@ def _spawn_background_daemon(
             config_path=config_path,
             verbose=verbose,
             extra_env=extra_env,
+            shutdown_token=shutdown_token,
         )
         if _wait_for_hook_server(spawn_port, process=process):
             break
@@ -759,6 +875,7 @@ def _spawn_background_daemon(
         reused=False,
         mode=mode,
         credentials_injected=bool(extra_env),
+        shutdown_token=shutdown_token,
     )
     _log(verbose, f"hook daemon: started pid={process.pid} port={spawn_port}")
     _schedule_warm_caches(config)
@@ -920,12 +1037,85 @@ def _terminate_pid(pid: int) -> bool:
     return not pid_alive(pid)
 
 
+def _wait_for_graceful_exit(port: int, pid: int | None, *, timeout: float) -> bool:
+    def gone() -> bool:
+        return not is_port_in_use(port) and (pid is None or not _pid_alive(pid))
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if gone():
+            return True
+        time.sleep(STARTUP_POLL_SECONDS)
+    return gone()
+
+
+def try_graceful_shutdown(
+    entry: dict[str, Any],
+    *,
+    verbose: bool,
+    label: str,
+    timeout: float = _GRACEFUL_SHUTDOWN_WAIT_SECONDS,
+) -> bool:
+    """Ask the server recorded in *entry* to exit on its own (Windows); True once it is gone.
+
+    Windows has no SIGTERM for a windowless daemon, so without this every stop is a hard
+    ``taskkill /F`` that skips uvicorn shutdown, the atexit tier flush and pid.json cleanup.
+    The request carries the token recorded in the entry. Callers fall back to killing.
+    """
+    from cyt.runtime_registry import SHUTDOWN_TOKEN_KEY
+
+    token = entry.get(SHUTDOWN_TOKEN_KEY)
+    port = entry.get("port")
+    if not is_windows() or not isinstance(token, str) or not token or not isinstance(port, int):
+        return False
+    from cyt.hook.daemon_client import listener_is_trusted, post_hook_shutdown
+
+    if not is_port_in_use(port) or not listener_is_trusted(port):
+        return False
+    if not post_hook_shutdown(port, token, timeout=_GRACEFUL_SHUTDOWN_REQUEST_TIMEOUT_SECONDS):
+        return False
+    pid_value = entry.get("pid")
+    pid = pid_value if isinstance(pid_value, int) and not entry.get("reused") else None
+    if _wait_for_graceful_exit(port, pid, timeout=timeout):
+        _log(verbose, f"{label}: port {port} shut down gracefully")
+        return True
+    _log(verbose, f"{label}: port {port} did not exit within {timeout:g}s; forcing")
+    return False
+
+
+def _terminate_registry_pid(
+    entry: dict[str, Any],
+    target_pid: int,
+    *,
+    verbose: bool,
+    label: str,
+) -> bool:
+    """Kill the PID recorded in *entry* unless it died or was reused; True when killed."""
+    if not _pid_alive(target_pid):
+        _log(verbose, f"{label}: pid {target_pid} not running")
+        return False
+    if not registry_pid_is_ours(entry, target_pid):
+        _log(
+            verbose,
+            f"{label}: pid {target_pid} is not the recorded cyt process (pid reused); "
+            "leaving process alone",
+        )
+        return False
+    if _fast_terminate_pid(target_pid):
+        _log(verbose, f"{label}: stopped pid={target_pid}")
+        return True
+    _log(verbose, f"{label}: failed to stop pid={target_pid}")
+    return False
+
+
 def _stop_registry_entry(
     entry: dict[str, Any],
     *,
     verbose: bool,
     label: str,
 ) -> bool:
+    if try_graceful_shutdown(entry, verbose=verbose, label=label):
+        return True
     target_pid: int | None = None
     if not entry.get("reused"):
         pid_value = entry.get("pid")
@@ -934,14 +1124,7 @@ def _stop_registry_entry(
 
     stopped = False
     if target_pid is not None:
-        if _pid_alive(target_pid):
-            if _fast_terminate_pid(target_pid):
-                stopped = True
-                _log(verbose, f"{label}: stopped pid={target_pid}")
-            else:
-                _log(verbose, f"{label}: failed to stop pid={target_pid}")
-        else:
-            _log(verbose, f"{label}: pid {target_pid} not running")
+        stopped = _terminate_registry_pid(entry, target_pid, verbose=verbose, label=label)
 
     port_value = entry.get("port")
     if isinstance(port_value, int):
@@ -974,13 +1157,19 @@ def _stop_hook_server_on_port(
     if not live and not (force and port_in_use):
         return False
 
+    entry = find_hook_daemon_entry_for_port(port)
+    if entry is not None and try_graceful_shutdown(entry, verbose=verbose, label=label):
+        return True
+
     pid = _find_listen_pid(port)
     if pid is None:
         if force and port_in_use:
             _log(verbose, f"{label}: port {port} in use but no listener pid found; force killing")
             return _force_kill_port_listeners(port, verbose=verbose)
         return False
-    if not force and not _process_matches_cyt_proxy(pid):
+    # ``force`` skips the command-line match only for a health-verified hook server:
+    # an unverified listener (some other app on the configured port) is never killed.
+    if (not force or not live) and not _process_matches_cyt_proxy(pid):
         _log(
             verbose,
             f"{label}: port {port} listener pid {pid} is not a cyt proxy; leaving process alone",

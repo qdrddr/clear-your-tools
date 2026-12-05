@@ -83,12 +83,12 @@ def _hook_daemon_exclude_sets(*, except_proxy_registry: bool = False) -> tuple[s
 def _proxy_listener_pid(port: int) -> int | None:
     from cyt.hook.daemon import _find_listen_pid
     from cyt.hook.port import fetch_cyt_health
-    from cyt.launch.proxy_guard import _is_cyt_health, is_port_in_use
+    from cyt.launch.proxy_guard import is_cyt_health, is_port_in_use
 
     if not is_port_in_use(port):
         return None
     health = fetch_cyt_health(port)
-    if not _is_cyt_health(health):
+    if not is_cyt_health(health):
         return None
     return _find_listen_pid(port)
 
@@ -120,6 +120,7 @@ def _collect_registry_proxy_pids(
     seen: set[int],
     ordered: list[int],
 ) -> None:
+    from cyt.hook.daemon import _pid_alive, registry_pid_is_ours
     from cyt.runtime_registry import read_proxy_entries
 
     for entry in read_proxy_entries():
@@ -127,7 +128,15 @@ def _collect_registry_proxy_pids(
         if isinstance(port, int) and port in exclude_ports:
             continue
         pid = entry.get("pid")
-        if isinstance(pid, int):
+        # pid.json survives crashes and reboots: only a PID that is still the recorded
+        # process may be stopped (the health-verified port listener below needs no guard).
+        # The identity check spawns process lookups: skip it for dead or excluded PIDs.
+        if (
+            isinstance(pid, int)
+            and pid not in exclude_pids
+            and _pid_alive(pid)
+            and registry_pid_is_ours(entry, pid)
+        ):
             _try_add_proxy_pid(
                 pid,
                 seen=seen,
@@ -219,6 +228,26 @@ def _collect_proxy_pids(
     return ordered
 
 
+def _registry_entry_target_pids(entry: dict[str, Any], *, verbose: bool) -> list[int]:
+    """PIDs to stop for a registry *entry*: its recorded PID (unless reused) and its listener."""
+    from cyt.hook.daemon import _log, _pid_alive, registry_pid_is_ours
+
+    port = entry.get("port")
+    pid = entry.get("pid")
+    targets: list[int] = []
+    if isinstance(pid, int):
+        # pid.json survives crashes and reboots: the recorded PID may be a stranger now.
+        if _pid_alive(pid) and not registry_pid_is_ours(entry, pid):
+            _log(verbose, f"cyt stop: pid {pid} is not the recorded cyt proxy (pid reused)")
+        else:
+            targets.append(pid)
+    if isinstance(port, int):
+        listener = _proxy_listener_pid(port)
+        if listener is not None:
+            targets.append(listener)
+    return targets
+
+
 def _stop_proxy_registry_entry(
     entry: dict[str, Any],
     *,
@@ -226,32 +255,29 @@ def _stop_proxy_registry_entry(
     exclude_pids: set[int],
 ) -> bool:
     """Stop one reverse proxy from the runtime registry."""
-    from cyt.hook.daemon import _log, _pid_alive, _terminate_pid
+    from cyt.hook.daemon import _log, _pid_alive, _terminate_pid, try_graceful_shutdown
+    from cyt.runtime_registry import remove_proxy_entries
 
     port = entry.get("port")
-    pid = entry.get("pid")
-    targets: list[int] = []
-    if isinstance(pid, int):
-        targets.append(pid)
-    if isinstance(port, int):
-        listener = _proxy_listener_pid(port)
-        if listener is not None:
-            targets.append(listener)
-
     stopped = False
-    seen: set[int] = set()
-    for target_pid in targets:
-        if target_pid in seen or target_pid in exclude_pids:
-            continue
-        seen.add(target_pid)
-        if not _pid_alive(target_pid):
-            continue
-        _terminate_pid(target_pid)
+    if entry.get("pid") not in exclude_pids and try_graceful_shutdown(
+        entry,
+        verbose=verbose,
+        label="cyt stop",
+    ):
         stopped = True
-        _log(verbose, f"cyt stop: stopped proxy pid={target_pid} port={port}")
+    else:
+        seen: set[int] = set()
+        for target_pid in _registry_entry_target_pids(entry, verbose=verbose):
+            if target_pid in seen or target_pid in exclude_pids:
+                continue
+            seen.add(target_pid)
+            if not _pid_alive(target_pid):
+                continue
+            _terminate_pid(target_pid)
+            stopped = True
+            _log(verbose, f"cyt stop: stopped proxy pid={target_pid} port={port}")
     if isinstance(port, int):
-        from cyt.runtime_registry import remove_proxy_entries
-
         remove_proxy_entries(ports={port})
     return stopped
 

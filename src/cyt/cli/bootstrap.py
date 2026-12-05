@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -27,5 +28,10 @@ def bootstrap_script_path(script: Path) -> None:
         return
     uv = shutil.which("uv")
     if uv is not None:
-        os.execv(uv, [uv, "run", "--project", str(repo), str(script.resolve()), *sys.argv[1:]])
+        argv = [uv, "run", "--project", str(repo), str(script.resolve()), *sys.argv[1:]]
+        if sys.platform == "win32":
+            # Windows ``os.execv`` does not quote arguments (paths with spaces split) and
+            # returns control to the caller at once, losing the exit code: run and wait.
+            raise SystemExit(subprocess.run(argv, check=False).returncode)
+        os.execv(uv, argv)
     sys.path.insert(0, str(repo / "src"))

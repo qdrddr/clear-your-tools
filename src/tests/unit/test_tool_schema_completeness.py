@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -62,12 +63,24 @@ FULL_SEMBLE = {
 }
 
 
+def _join_register_hydrate_threads() -> None:
+    """Wait for background hydration started by register_catalog in this test.
+
+    A late thread would otherwise write this test's catalog into the next test's
+    (monkeypatched) disk cache, which leaks fuller schemas across tests.
+    """
+    for thread in threading.enumerate():
+        if thread.name == "cyt-catalog-register-hydrate":
+            thread.join(timeout=30)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_catalog_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr("cyt.hook.active_workspace.touch_active_workspace", lambda *_a, **_k: None)
     reset_catalog_state()
     _managers.clear()
     yield
+    _join_register_hydrate_threads()
     reset_catalog_state()
     _managers.clear()
 

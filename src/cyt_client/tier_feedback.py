@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from cyt_client.port import HOOK_CONNECT_PATH, HOOK_TIER_FEEDBACK_PATH, resolve_hook_url
 from cyt_client.rules_file import workspace_root_from_payload
+from cyt_client.transport import loopback_urlopen as urlopen
 from cyt_client.transport import post_timeout_seconds
 
 

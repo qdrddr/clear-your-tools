@@ -322,7 +322,7 @@ def then_get_tool_definitions_stub_full(gherkin_context: GherkinContext) -> None
     assert search_tools
     mcp_tool = search_tools[0].to_mcp_tool()
     assert mcp_tool.description
-    enum_values = mcp_tool.inputSchema["properties"]["tool_name"]["enum"]
+    enum_values = mcp_tool.input_schema["properties"]["tool_name"]["enum"]
     assert _GRAPH_TOOL in enum_values
 
 
@@ -330,7 +330,7 @@ def then_get_tool_definitions_stub_full(gherkin_context: GherkinContext) -> None
 def then_backend_stub_minimal(gherkin_context: GherkinContext) -> None:
     stubs = gherkin_context.payload["stubs"]
     backend = next(stub for stub in stubs if stub.to_mcp_tool().name == _GRAPH_TOOL)
-    assert backend.to_mcp_tool().inputSchema == {"type": "object", "properties": {}}
+    assert backend.to_mcp_tool().input_schema == {"type": "object", "properties": {}}
 
 
 @then("get-tool-definitions should not be stored in runtime catalog cache")

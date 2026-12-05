@@ -12,7 +12,7 @@ from cyt_client.rules_file import is_valid_workspace_root, workspace_root_from_p
 from cyt_client.skills import _payload_cwd
 
 SKIP_FILENAME = "skip.txt"
-GLOBAL_SKIP_PATH = Path("~/.config/cyt/skip.txt").expanduser()
+GLOBAL_SKIP_PATH = expand_home_path("~/.config/cyt/skip.txt")
 _AGENT_CYT_DIRS: dict[str, tuple[str, str]] = {
     "claude": (".claude/cyt", "~/.claude/cyt"),
     "codex": (".codex/cyt", "~/.codex/cyt"),

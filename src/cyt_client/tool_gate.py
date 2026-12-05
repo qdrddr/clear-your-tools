@@ -29,6 +29,7 @@ _CYT_MCP_GET_TOOL_DEFINITIONS_TOOL = "cyt-mcp_get-tool-definitions"
 _CYT_MCP_SERVER_NAMES = frozenset(
     {"cyt-mcp", "cyt-mcp-usr", "cyt-mcp-ws", "cyt-mcp-workspace", "cyt_mcp"},
 )
+CYT_MCP_SERVER_NAMES = _CYT_MCP_SERVER_NAMES
 _SHELL_TOOL_NAMES = frozenset({"Shell", "shell", "Bash", "bash"})
 
 
@@ -1051,25 +1052,73 @@ def validate_pre_tool_call(payload: dict[str, Any]) -> PreToolValidation:
     )
 
 
+# Claude Code and Codex share the ``hookSpecificOutput`` PreToolUse schema; Cursor has its own.
+_HOOK_SPECIFIC_OUTPUT_AGENTS = frozenset({"claude", "codex"})
+_PRE_TOOL_USE_EVENT = "PreToolUse"
+
+
+def format_pre_tool_deny_output(agent: str | None, reason: str) -> str:
+    """PreToolUse deny stdout in the schema of *agent* (unknown agents get Cursor's).
+
+    Claude Code / Codex: ``hookSpecificOutput`` needs ``hookEventName``, and the model is
+    shown ``permissionDecisionReason``. Cursor shows ``user_message`` to the user and feeds
+    ``agent_message`` back to the model.
+    """
+    if agent in _HOOK_SPECIFIC_OUTPUT_AGENTS:
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": _PRE_TOOL_USE_EVENT,
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                },
+            },
+        )
+    return json.dumps({"permission": "deny", "user_message": reason, "agent_message": reason})
+
+
+def format_pre_tool_allow_output(
+    agent: str | None,
+    updated_input: dict[str, Any] | None = None,
+) -> str:
+    """PreToolUse "no objection" stdout in the schema of *agent*.
+
+    For Claude Code and Codex this is the empty string unless the input is rewritten:
+    ``permissionDecision: "allow"`` would skip the user's own permission prompt in Claude
+    Code, and Codex only accepts ``allow`` together with ``updatedInput``. Silence (exit 0,
+    no output) leaves the normal permission flow in charge. Cursor expects an explicit allow.
+    """
+    if agent in _HOOK_SPECIFIC_OUTPUT_AGENTS:
+        if not updated_input:
+            return ""
+        return json.dumps(
+            {
+                "hookSpecificOutput": {
+                    "hookEventName": _PRE_TOOL_USE_EVENT,
+                    "permissionDecision": "allow",
+                    "updatedInput": updated_input,
+                },
+            },
+        )
+    if updated_input:
+        return json.dumps({"permission": "allow", "updated_input": updated_input})
+    return json.dumps({"permission": "allow"})
+
+
 def format_cursor_deny(reason: str) -> str:
-    return json.dumps({"permission": "deny", "user_message": reason})
+    return format_pre_tool_deny_output("cursor", reason)
 
 
 def format_codex_deny(reason: str) -> str:
-    return json.dumps(
-        {
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
-        },
-    )
+    return format_pre_tool_deny_output("codex", reason)
 
 
 def format_codex_pre_tool_allow() -> str:
-    return json.dumps({"permissionDecision": "allow"})
+    return format_pre_tool_allow_output("codex")
 
 
 def format_claude_deny(reason: str) -> str:
-    return json.dumps({"hookSpecificOutput": {"permissionDecision": "deny", "reason": reason}})
+    return format_pre_tool_deny_output("claude", reason)
 
 
 def extract_gated_tool_use_feedback(payload: dict[str, Any]) -> dict[str, Any] | None:

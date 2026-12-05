@@ -6,7 +6,6 @@ import json
 import logging
 import sys
 import tomllib
-import uuid
 from pathlib import Path
 from typing import Any
 
@@ -26,16 +25,27 @@ from cyt_client.mcp_entry import (
     CYT_MCP_SERVER_KEY,
     CYT_MCP_USER_SERVER_KEY,
     CYT_MCP_WORKSPACE_SERVER_KEY,
+    DEFAULT_WORKSPACE_HTTP_PORT,
     LEGACY_CYT_MCP_SERVER_KEY,
     LEGACY_CYT_MCP_WORKSPACE_SERVER_KEY,
     CytMcpTransport,
     backend_mcp_servers,
     build_cyt_mcp_mcp_server_entry,
     codex_cyt_mcp_toml_block,
+    codex_mcp_server_toml_block,
+    is_cyt_mcp_frontend_server,
     load_aggregator_transport_settings,
     normalize_cyt_mcp_transport,
+    remove_codex_mcp_server_section,
+    upsert_codex_mcp_server_block,
     user_aggregator_config_ref,
     workspace_aggregator_config_ref,
+)
+from cyt_client.pairing import (
+    ConfigFileError,
+    atomic_write_config_text,
+    load_json_config_object,
+    read_json_config_object,
 )
 
 logger = logging.getLogger(__name__)
@@ -45,7 +55,6 @@ DEFAULT_AGGREGATOR_PATH = DEFAULT_MCP_CONFIG_PATH  # deprecated alias
 DEFAULT_MCP_DIR = Path("~/.config/cyt/mcp")
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8765
-DEFAULT_WORKSPACE_HTTP_PORT = 8766
 DEFAULT_MCP_PATH = "/mcp"
 DEFAULT_CATALOG_PATH = "/catalog"
 
@@ -53,12 +62,15 @@ _AGENT_SOURCE_PATHS: dict[str, Path] = GLOBAL_AGENT_MCP_PATHS
 
 
 def _remove_cyt_mcp_frontend_keys(servers: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
-    removed = [key for key in servers if key in CYT_MCP_FRONTEND_SERVER_KEYS]
+    """Drop every cyt-mcp frontend entry (by key, or by a command/URL that runs cyt-mcp).
+
+    The same test decides what migration treats as a backend, so an entry that is never
+    migrated out is never left behind by a restore either.
+    """
+    removed = [key for key, spec in servers.items() if is_cyt_mcp_frontend_server(key, spec)]
     if not removed:
         return servers, []
-    cleaned = {
-        key: spec for key, spec in servers.items() if key not in CYT_MCP_FRONTEND_SERVER_KEYS
-    }
+    cleaned = {key: spec for key, spec in servers.items() if key not in removed}
     return cleaned, removed
 
 
@@ -70,40 +82,14 @@ def prompt_cyt_mcp_transport(*, default: CytMcpTransport = "stdio") -> CytMcpTra
         print("Enter stdio or http.", file=sys.stderr)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    import time
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-    replaced = False
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        last_error: OSError | None = None
-        for attempt in range(5):
-            try:
-                tmp.replace(path)
-                replaced = True
-                break
-            except PermissionError as exc:
-                last_error = exc
-                if attempt == 4:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-        if not replaced and last_error is not None:
-            raise last_error
-    finally:
-        if not replaced:
-            tmp.unlink(missing_ok=True)
-
-
 def _extract_mcp_servers_from_json(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    if not isinstance(payload, dict):
+        # utf-8-sig: a BOM must not hide the backends (the frontend-only write that
+        # follows a migration would then drop them).
+        payload = read_json_config_object(path)
+    except ConfigFileError:
         return {}
     servers = payload.get("mcpServers")
     return servers if isinstance(servers, dict) else {}
@@ -169,61 +155,43 @@ def has_migratable_mcp_backends(agent: str, scope: CytInstallScope) -> bool:
 def _strip_codex_mcp_server_sections(text: str, server_keys: frozenset[str]) -> tuple[str, bool]:
     changed = False
     for key in server_keys:
-        marker = f"[mcp_servers.{key}]"
-        if marker not in text:
-            continue
-        before, _, after = text.partition(marker)
-        next_section = after.find("\n[mcp_servers.")
-        if next_section >= 0:
-            text = before.rstrip() + after[next_section:]
-        else:
-            text = before.rstrip() + "\n"
-        changed = True
+        text, removed = remove_codex_mcp_server_section(text, key)
+        changed = changed or removed
     return text, changed
 
 
+def _codex_frontend_server_keys(text: str) -> frozenset[str]:
+    """cyt-mcp frontend server names in Codex TOML: the known keys plus any entry whose
+    command or URL runs cyt-mcp (the JSON agents use the same test)."""
+    try:
+        payload: object = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return CYT_MCP_FRONTEND_SERVER_KEYS
+    servers = payload.get("mcp_servers") if isinstance(payload, dict) else None
+    if not isinstance(servers, dict):
+        return CYT_MCP_FRONTEND_SERVER_KEYS
+    detected = {
+        str(name) for name, spec in servers.items() if is_cyt_mcp_frontend_server(str(name), spec)
+    }
+    return CYT_MCP_FRONTEND_SERVER_KEYS | detected
+
+
+_CYT_ONLY_SPEC_KEYS = frozenset({"cyt_oauth"})
+
+
 def _codex_mcp_server_toml_block(server_key: str, spec: dict[str, Any]) -> str:
-    section = f"[mcp_servers.{server_key}]"
-    url = spec.get("url")
-    if isinstance(url, str) and url.strip():
-        return f'\n{section}\nurl = "{url.strip()}"\n'
-    command = str(spec.get("command", "")).strip()
-    args = spec.get("args")
-    if not isinstance(args, list):
-        args = []
-    lines = [f"\n{section}"]
-    if command:
-        lines.append(f'command = "{command}"')
-    if args:
-        lines.append(f"args = {json.dumps(args)}")
-    cwd = spec.get("cwd")
-    if isinstance(cwd, str) and cwd.strip():
-        lines.append(f'cwd = "{cwd.strip()}"')
-    env = spec.get("env")
-    if isinstance(env, dict) and env:
-        lines.append("env = {")
-        for key, value in env.items():
-            lines.append(f"  {json.dumps(str(key))} = {json.dumps(str(value))}")
-        lines.append("}")
-    enabled = spec.get("enabled")
-    if isinstance(enabled, bool):
-        lines.append(f"enabled = {'true' if enabled else 'false'}")
-    server_type = spec.get("type")
-    if isinstance(server_type, str) and server_type.strip():
-        lines.append(f'type = "{server_type.strip()}"')
-    return "\n".join(lines) + "\n"
+    """Codex TOML for a backend, keeping every original key (headers, timeouts, ...)."""
+    return codex_mcp_server_toml_block(
+        server_key,
+        {key: value for key, value in spec.items() if key not in _CYT_ONLY_SPEC_KEYS},
+    )
 
 
 def _restore_json_mcp_backends(backends: dict[str, Any], target_path: Path) -> bool:
-    if target_path.is_file():
-        try:
-            raw = json.loads(target_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            raw = {}
-    else:
-        raw = {}
-    if not isinstance(raw, dict):
-        raw = {}
+    # An unparsable config is reported and left alone, never replaced by just the backends.
+    raw = load_json_config_object(target_path)
+    if raw is None:
+        return False
     existing = raw.get("mcpServers")
     if not isinstance(existing, dict):
         existing = {}
@@ -237,33 +205,28 @@ def _restore_json_mcp_backends(backends: dict[str, Any], target_path: Path) -> b
     if not changed:
         return False
     raw["mcpServers"] = merged
-    _atomic_write_text(target_path, json.dumps(raw, indent=2) + "\n")
+    atomic_write_config_text(target_path, json.dumps(raw, indent=2) + "\n")
     print(f"Restored MCP backends to {target_path}", file=sys.stderr)
     return True
 
 
 def _restore_codex_mcp_backends(backends: dict[str, Any], target_path: Path) -> bool:
-    text = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
-    text, changed = _strip_codex_mcp_server_sections(text, CYT_MCP_FRONTEND_SERVER_KEYS)
+    original = target_path.read_text(encoding="utf-8") if target_path.is_file() else ""
+    text, _stripped = _strip_codex_mcp_server_sections(
+        original,
+        _codex_frontend_server_keys(original),
+    )
     for name, spec in backends.items():
         if not isinstance(spec, dict):
             continue
-        marker = f"[mcp_servers.{name}]"
-        if marker in text:
-            before, _, after = text.partition(marker)
-            next_section = after.find("\n[mcp_servers.")
-            if next_section >= 0:
-                text = before.rstrip() + after[next_section:]
-            else:
-                text = before.rstrip() + "\n"
-            changed = True
-        block = _codex_mcp_server_toml_block(name, spec)
-        if block.strip() not in text:
-            changed = True
-        text = text.rstrip() + block
-    if not changed:
+        text = upsert_codex_mcp_server_block(
+            text,
+            str(name),
+            _codex_mcp_server_toml_block(str(name), spec),
+        )
+    if text == original:
         return False
-    _atomic_write_text(target_path, text)
+    atomic_write_config_text(target_path, text)
     print(f"Restored MCP backends to {target_path}", file=sys.stderr)
     return True
 
@@ -325,7 +288,7 @@ def migrate_agent_backends_from(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     if not servers:
         if not target_path.is_file():
-            _atomic_write_text(target_path, json.dumps({"mcpServers": {}}, indent=2) + "\n")
+            atomic_write_config_text(target_path, json.dumps({"mcpServers": {}}, indent=2) + "\n")
         return target_path
     if (agent or "cursor").strip() == "codex" and target_path.suffix == ".toml":
         _restore_codex_mcp_backends(servers, target_path)
@@ -470,7 +433,7 @@ def write_mcp_config_yaml_at(
             "",
         ],
     )
-    _atomic_write_text(path, "\n".join(lines))
+    atomic_write_config_text(path, "\n".join(lines))
     print(f"\nWrote {path} (agent mapping includes {backends})", file=sys.stderr)
     return path
 
@@ -513,7 +476,7 @@ def clear_stale_verify_only_in_aggregator(
     updated = text.replace("verify_only: true", "verify_only: false")
     if updated == text:
         return False
-    _atomic_write_text(path, updated)
+    atomic_write_config_text(path, updated)
     print(f"Cleared stale verify_only flag in {path}", file=sys.stderr)
     return True
 
@@ -527,6 +490,26 @@ def cyt_mcp_hook_settings_overlay(
     return {"agent": agent.strip() or "cursor"}
 
 
+def _aggregator_settings_path(
+    aggregator_config: Path | str | None,
+    workspace_root: Path | None,
+) -> Path | None:
+    """File to read the gateway's HTTP host/port from for a ``--config`` reference.
+
+    The workspace reference is a relative string (kept relative in the agent entry); it must
+    be read from the workspace, or ``cyt-mcp-ws`` gets the user gateway's URL and port.
+    """
+    if aggregator_config is None or isinstance(aggregator_config, Path):
+        return aggregator_config
+    text = aggregator_config.strip()
+    if not text or text.startswith("~"):
+        return None  # the user-global reference: the default aggregator path
+    ref = Path(text)
+    if ref.is_absolute():
+        return ref
+    return workspace_root / ref if workspace_root is not None else None
+
+
 def _build_cyt_mcp_entry(
     agent: str,
     *,
@@ -534,11 +517,12 @@ def _build_cyt_mcp_entry(
     transport: CytMcpTransport,
     aggregator_config: Path | str | None,
     workspace_cwd: str | None = None,
+    workspace_root: Path | None = None,
 ) -> dict[str, Any]:
     from cyt.hook.cli_invocation import detect_cyt_mcp_cli_invocation
 
     invocation = invocation or detect_cyt_mcp_cli_invocation()
-    agg_path = aggregator_config if isinstance(aggregator_config, Path) else None
+    agg_path = _aggregator_settings_path(aggregator_config, workspace_root)
     _, host, port, mcp_path, _catalog_path = load_aggregator_transport_settings(agg_path)
     if invocation.is_dev and invocation.repo_root is not None:
         return build_cyt_mcp_mcp_server_entry(
@@ -574,48 +558,25 @@ def _write_codex_cyt_mcp_entry(
         text = path.read_text(encoding="utf-8")
     else:
         text = ""
-    marker = f"[mcp_servers.{server_key}]"
+    original = text
     block = codex_cyt_mcp_toml_block(agent, entry, server_key=server_key)
-    legacy_marker = f"[mcp_servers.{LEGACY_CYT_MCP_WORKSPACE_SERVER_KEY}]"
-    if legacy_marker in text and server_key in {
-        CYT_MCP_WORKSPACE_SERVER_KEY,
-        LEGACY_CYT_MCP_WORKSPACE_SERVER_KEY,
-    }:
-        before, _, after = text.partition(legacy_marker)
-        next_section = after.find("\n[mcp_servers.")
-        if next_section >= 0:
-            text = before.rstrip() + after[next_section:]
-        else:
-            text = before.rstrip() + "\n"
-    legacy_user_marker = f"[mcp_servers.{LEGACY_CYT_MCP_SERVER_KEY}]"
-    if legacy_user_marker in text and server_key in {CYT_MCP_SERVER_KEY, CYT_MCP_USER_SERVER_KEY}:
-        before, _, after = text.partition(legacy_user_marker)
-        next_section = after.find("\n[mcp_servers.")
-        if next_section >= 0:
-            text = before.rstrip() + after[next_section:]
-        else:
-            text = before.rstrip() + "\n"
-    if marker in text:
-        before, _, after = text.partition(marker)
-        next_section = after.find("\n[mcp_servers.")
-        if next_section >= 0:
-            text = before.rstrip() + after[next_section:]
-        else:
-            text = before.rstrip() + "\n"
-    elif server_key in text and block.strip() in text:
+    if server_key in {CYT_MCP_WORKSPACE_SERVER_KEY, LEGACY_CYT_MCP_WORKSPACE_SERVER_KEY}:
+        text, _removed = remove_codex_mcp_server_section(
+            text,
+            LEGACY_CYT_MCP_WORKSPACE_SERVER_KEY,
+        )
+    if server_key in {CYT_MCP_SERVER_KEY, CYT_MCP_USER_SERVER_KEY}:
+        text, _removed = remove_codex_mcp_server_section(text, LEGACY_CYT_MCP_SERVER_KEY)
+    updated = upsert_codex_mcp_server_block(text, server_key, block)
+    if updated == original:
         return
-    _atomic_write_text(path, text.rstrip() + block)
+    atomic_write_config_text(path, updated)
     print(f"Wrote {server_key} entry to {path}", file=sys.stderr)
 
 
-def _load_json_mcp_config(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {}
-    return raw if isinstance(raw, dict) else {}
+def _load_json_mcp_config(path: Path) -> dict[str, Any] | None:
+    """Agent MCP config as a dict; ``None`` (reported on stderr) when it cannot be parsed."""
+    return load_json_config_object(path)
 
 
 def _merge_cyt_mcp_json_servers(
@@ -665,6 +626,8 @@ def _write_json_cyt_mcp_entry(
     frontend_only: bool = False,
 ) -> None:
     raw = _load_json_mcp_config(path)
+    if raw is None:
+        return
     servers = _merge_cyt_mcp_json_servers(
         raw,
         entry,
@@ -674,7 +637,7 @@ def _write_json_cyt_mcp_entry(
     if servers is None:
         return
     raw["mcpServers"] = servers
-    _atomic_write_text(path, json.dumps(raw, indent=2) + "\n")
+    atomic_write_config_text(path, json.dumps(raw, indent=2) + "\n")
     print(f"Wrote {server_key} entry to {path}", file=sys.stderr)
     if transport == "http":
         print(
@@ -695,6 +658,7 @@ def write_agent_cyt_mcp_entry_at(
     aggregator_config: Path | str | None = None,
     workspace_cwd: str | None = None,
     frontend_only: bool = False,
+    workspace_root: Path | None = None,
 ) -> None:
     agent = agent.strip() or "cursor"
     entry = _build_cyt_mcp_entry(
@@ -703,6 +667,7 @@ def write_agent_cyt_mcp_entry_at(
         transport=transport,
         aggregator_config=aggregator_config,
         workspace_cwd=workspace_cwd,
+        workspace_root=workspace_root,
     )
     if agent == "codex":
         _write_codex_cyt_mcp_entry(path, agent, entry, server_key=server_key)
@@ -770,6 +735,7 @@ def write_workspace_cyt_mcp_entry(
         server_key=CYT_MCP_WORKSPACE_SERVER_KEY,
         aggregator_config=workspace_aggregator_config_ref(agent, scope.workspace_root),
         frontend_only=frontend_only,
+        workspace_root=scope.workspace_root,
     )
 
 
@@ -790,7 +756,7 @@ def _ensure_shared_workspace_config(
         if legacy.is_file():
             legacy.rename(shared_config)
             return
-    _atomic_write_text(shared_config, "{}\n")
+    atomic_write_config_text(shared_config, "{}\n")
 
 
 def _migrate_workspace_legacy_files(
@@ -903,20 +869,17 @@ def _project_cyt_mcp_removal_skipped(mcp_path: Path | None, user_mcp: Path) -> b
 
 def _remove_codex_project_cyt_mcp(mcp_path: Path) -> bool:
     text = mcp_path.read_text(encoding="utf-8")
-    text, changed = _strip_codex_mcp_server_sections(text, CYT_MCP_FRONTEND_SERVER_KEYS)
+    text, changed = _strip_codex_mcp_server_sections(text, _codex_frontend_server_keys(text))
     if not changed:
         return False
-    _atomic_write_text(mcp_path, text)
+    atomic_write_config_text(mcp_path, text)
     print(f"Removed cyt-mcp frontend from {mcp_path}", file=sys.stderr)
     return True
 
 
 def _remove_json_project_cyt_mcp(mcp_path: Path) -> bool:
-    try:
-        raw = json.loads(mcp_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(raw, dict):
+    raw = load_json_config_object(mcp_path)
+    if raw is None:
         return False
     servers = raw.get("mcpServers")
     if not isinstance(servers, dict):
@@ -925,7 +888,7 @@ def _remove_json_project_cyt_mcp(mcp_path: Path) -> bool:
     if not removed:
         return False
     raw["mcpServers"] = cleaned
-    _atomic_write_text(mcp_path, json.dumps(raw, indent=2) + "\n")
+    atomic_write_config_text(mcp_path, json.dumps(raw, indent=2) + "\n")
     print(f"Removed {', '.join(removed)} from {mcp_path}", file=sys.stderr)
     return True
 

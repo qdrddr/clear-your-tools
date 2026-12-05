@@ -10,6 +10,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, cast
 
+import yaml
+
 from cyt.mcpc.catalog import _cache_key_for_config, _McpcCacheKey
 from cyt.mcpc.cli import (
     clear_session_capabilities_cache,
@@ -23,6 +25,7 @@ from cyt.mcpc.runtime import (
     uses_mcpc_tool_catalog,
 )
 from cyt.mcpc.session_health import eligible_session_names
+from cyt.mcpc.shell_quote import has_control_chars, quote_agent_shell_arg, single_line
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +105,40 @@ def _text_from_mcp_contents(payload: object | None) -> tuple[str, str]:
     return text, mime_type
 
 
+_MAX_URI_LENGTH = 2048
+
+
+def _safe_uri(raw: object) -> str:
+    """Return the server-supplied URI, or ``""`` when it must not reach a command line."""
+    uri = str(raw or "").strip()
+    if not uri or len(uri) > _MAX_URI_LENGTH:
+        return ""
+    # A leading "-" would be read by mcpc as an option; control characters and line
+    # breaks could rewrite the frontmatter or the suggested command.
+    if uri.startswith("-") or has_control_chars(uri):
+        logger.debug("mcpc item skipped: unsafe uri %r", uri[:80])
+        return ""
+    return uri
+
+
+def _mcpc_command(session: str, verb: str, uri: str) -> str:
+    return " ".join(
+        ["mcpc", "--json", quote_agent_shell_arg(session), verb, quote_agent_shell_arg(uri)],
+    )
+
+
+def _registry_content(frontmatter: dict[str, str], body: str) -> str:
+    # safe_dump quotes every value, so server text cannot add or replace keys.
+    header = yaml.safe_dump(
+        frontmatter,
+        sort_keys=False,
+        allow_unicode=True,
+        default_flow_style=False,
+        width=2**31 - 1,
+    )
+    return "\n".join(["---", header.rstrip("\n"), "---", "", body.strip()])
+
+
 def _skill_registry_content(
     *,
     session: str,
@@ -110,23 +147,13 @@ def _skill_registry_content(
     description: str,
     body: str,
 ) -> str:
-    lines = [
-        "---",
-        f"name: {name}",
-    ]
+    frontmatter = {"name": single_line(name)}
     if description.strip():
-        lines.append(f"description: {description.strip()}")
-    lines.extend(
-        [
-            f"mcpc_session: {session}",
-            f"mcpc_skill_uri: {uri}",
-            f"mcpc_command: mcpc --json {session} skills-get {uri}",
-            "---",
-            "",
-            body.strip(),
-        ],
-    )
-    return "\n".join(lines)
+        frontmatter["description"] = single_line(description)
+    frontmatter["mcpc_session"] = session
+    frontmatter["mcpc_skill_uri"] = uri
+    frontmatter["mcpc_command"] = _mcpc_command(session, "skills-get", uri)
+    return _registry_content(frontmatter, body)
 
 
 def _resource_registry_content(
@@ -138,24 +165,16 @@ def _resource_registry_content(
     mime_type: str,
     body: str,
 ) -> str:
-    lines = [
-        "---",
-        f"name: {name}",
-    ]
+    frontmatter = {"name": single_line(name)}
     if description.strip():
-        lines.append(f"description: {description.strip()}")
-    lines.extend(
-        [
-            f"mcpc_session: {session}",
-            "mcpc_kind: resource",
-            f"mcpc_uri: {uri}",
-            f"mcpc_command: mcpc --json {session} resources-read {uri}",
-        ],
-    )
+        frontmatter["description"] = single_line(description)
+    frontmatter["mcpc_session"] = session
+    frontmatter["mcpc_kind"] = "resource"
+    frontmatter["mcpc_uri"] = uri
+    frontmatter["mcpc_command"] = _mcpc_command(session, "resources-read", uri)
     if mime_type.strip():
-        lines.append(f"mimeType: {mime_type.strip()}")
-    lines.extend(["---", "", body.strip()])
-    return "\n".join(lines)
+        frontmatter["mimeType"] = single_line(mime_type)
+    return _registry_content(frontmatter, body)
 
 
 def _fetch_own_skill(executable: str) -> dict[str, str] | None:
@@ -195,10 +214,10 @@ def _fetch_session_skills(
         if not isinstance(raw_item, dict):
             continue
         item = cast(dict[str, Any], raw_item)
-        uri = str(item.get("url") or item.get("uri") or "").strip()
+        uri = _safe_uri(item.get("url") or item.get("uri"))
         if not uri:
             continue
-        name = str(item.get("name") or uri.rsplit("/", 1)[-1] or "skill").strip()
+        name = single_line(str(item.get("name") or uri.rsplit("/", 1)[-1] or "skill"))
         description = str(item.get("description") or "").strip()
         get_payload = run_mcpc_json(executable, [session, "skills-get", uri])
         body, mime_type = _text_from_mcp_contents(get_payload)
@@ -213,7 +232,7 @@ def _fetch_session_skills(
             description=description,
             body=body,
         )
-        safe_name = name.replace("/", "-")
+        safe_name = name.replace("/", "-").replace("\\", "-")
         sources.append(
             _inline_source(
                 path=f"mcpc/{session.lstrip('@')}/skills/{safe_name}.md",
@@ -243,13 +262,13 @@ def _fetch_session_resources(
         if not isinstance(raw_item, dict):
             continue
         item = cast(dict[str, Any], raw_item)
-        uri = str(item.get("uri") or "").strip()
+        uri = _safe_uri(item.get("uri"))
         if not uri:
             continue
         mime_type = str(item.get("mimeType") or "text/markdown").strip()
         if allowed_mime_types and mime_type not in allowed_mime_types:
             continue
-        name = str(item.get("name") or uri.rsplit("/", 1)[-1] or "resource").strip()
+        name = single_line(str(item.get("name") or uri.rsplit("/", 1)[-1] or "resource"))
         description = str(item.get("description") or "").strip()
         read_payload = run_mcpc_json(executable, [session, "resources-read", uri])
         body, read_mime = _text_from_mcp_contents(read_payload)
@@ -266,7 +285,7 @@ def _fetch_session_resources(
             mime_type=effective_mime,
             body=body,
         )
-        safe_name = name.replace("/", "-")
+        safe_name = name.replace("/", "-").replace("\\", "-")
         sources.append(
             _inline_source(
                 path=f"mcpc/{session.lstrip('@')}/resources/{safe_name}.md",

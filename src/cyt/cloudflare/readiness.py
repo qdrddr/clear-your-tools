@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import sys
 from typing import Any, Literal
 
-from cyt.cloudflare.mcp import fetch_cloudflare_tools_list_async
+from cyt.cloudflare.mcp import fetch_cloudflare_tools_list_async, portal_url_allows_credentials
 from cyt.cloudflare.runtime import (
     load_config,
     resolve_credential,
@@ -15,6 +16,8 @@ from cyt.cloudflare.runtime import (
     tools_hook_cloudflare_url,
     uses_cloudflare_tool_catalog,
 )
+
+logger = logging.getLogger(__name__)
 
 CloudflarePortalProbe = Literal["ok", "empty", "unavailable"]
 
@@ -28,6 +31,14 @@ CF_EMPTY_TOOLS_HINT = (
 
 
 def _resolve_credentials(config: dict[str, Any]) -> tuple[str | None, str | None]:
+    portal_url = tools_hook_cloudflare_url(config)
+    if portal_url and not portal_url_allows_credentials(portal_url):
+        # Same guard as cyt.cloudflare.catalog: checked before any credential lookup.
+        logger.warning(
+            "cloudflare portal URL %s is not https; CF Access credentials are not sent",
+            portal_url,
+        )
+        return None, None
     client_id_var = tools_hook_cloudflare_access_client_id_var(config)
     secret_var = tools_hook_cloudflare_access_client_secret_var(config)
     client_id, _ = resolve_credential(client_id_var, allow_prompt=False)

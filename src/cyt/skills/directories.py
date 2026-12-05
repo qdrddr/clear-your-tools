@@ -5,6 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from cyt_client.agent_home import expand_agent_home_path
+
 WORKSPACE_SKILLS_DIR = ".agents/skills"
 
 _AGENT_SKILL_PAIRS: dict[str, tuple[str, str]] = {
@@ -97,7 +99,8 @@ def resolve_skill_directories(
         project_rel, home_rel = pair
         if workspace_root is not None:
             _append_directory(directories, seen, project_rel, workspace_root)
-        _append_directory(directories, seen, home_rel, workspace_root)
+        # ~/.claude and ~/.codex move with CLAUDE_CONFIG_DIR / CODEX_HOME.
+        _append_directory(directories, seen, str(expand_agent_home_path(home_rel)), workspace_root)
         if resolved_agent == "cursor":
             _append_directory(
                 directories,

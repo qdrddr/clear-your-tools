@@ -299,8 +299,9 @@ def test_llm_select_ids_uses_per_bulk_soft_budget_in_prompt() -> None:
         cached_content_tokens: int | None = None,
         bulk_index: int = 0,
         selector_kind: str = "tools",
+        timeout_seconds: float | None = None,
     ) -> tuple[RelevantChunkSelections, StageTokenUsage]:
-        del cached_content_tokens, bulk_index, selector_kind
+        del cached_content_tokens, bulk_index, selector_kind, timeout_seconds
         captured_prompts.append(system_prompt)
         return RelevantChunkSelections(selections=[ChunkSelection(id=1, score=80)]), empty_usage()
 

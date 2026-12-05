@@ -189,7 +189,7 @@ def _build_tool_proposals(
     target_tier: ProposalTier,
     effective_deny: tuple[str, ...],
 ) -> list[ToolProposal]:
-    from cyt.permissions.match import split_catalog_tool_name
+    from cyt.permissions.match import catalog_tool_identity
     from cyt.tiers.entity_origin import (
         parse_tool_entity_id,
         resolve_mcp_server_origin,
@@ -214,8 +214,7 @@ def _build_tool_proposals(
             tool_name = bare or tool_name
         if not server or not tool_name:
             for catalog_tool in catalog_tools:
-                cname = str(catalog_tool.get("name") or "")
-                parts = split_catalog_tool_name(cname)
+                parts = catalog_tool_identity(catalog_tool)
                 if parts is None:
                     continue
                 if not tool_name or parts[1] == tool_name:
@@ -308,7 +307,7 @@ def _partition_tool_proposals(
     effective_deny: tuple[str, ...],
     target_tier: ProposalTier,
 ) -> tuple[list[ServerRollupProposal], list[ToolProposal]]:
-    from cyt.permissions.match import split_catalog_tool_name
+    from cyt.permissions.match import catalog_tool_identity
 
     server_rollups: list[ServerRollupProposal] = []
     leftover_tools: list[ToolProposal] = []
@@ -318,8 +317,7 @@ def _partition_tool_proposals(
 
     servers_in_catalog: dict[str, set[str]] = {}
     for tool in catalog_tools:
-        cname = str(tool.get("name") or "")
-        parts = split_catalog_tool_name(cname)
+        parts = catalog_tool_identity(tool)
         if parts is None:
             continue
         srv, tname = parts
@@ -828,7 +826,7 @@ def _format_wizard_path(
             resolved = expanded.resolve()
             ws = workspace_root.expanduser().resolve()
             rel = resolved.relative_to(ws)
-            return "." if str(rel) == "." else str(rel)
+            return "." if str(rel) == "." else rel.as_posix()
         except (OSError, ValueError):
             pass
     return _short_path(expanded)

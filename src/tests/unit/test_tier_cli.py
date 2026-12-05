@@ -15,6 +15,12 @@ from cyt.tiers.models import EffectiveStats, EntityTierState, Tier, TierProject
 from cyt.tiers.store import TierStore
 
 
+@pytest.fixture(autouse=True)
+def _load_cwd_config(monkeypatch: MonkeyPatch) -> None:
+    # These tests chdir into tmp_path and rely on its ./config.yaml (opt-in since F24).
+    monkeypatch.setenv("CYT_LOAD_CWD_CONFIG", "1")
+
+
 def _mock_tracked_catalog(monkeypatch: MonkeyPatch, *tool_names: str) -> None:
     catalog = [{"name": name, "cyt_catalog_source": "cyt_mcp"} for name in tool_names]
     monkeypatch.setattr(

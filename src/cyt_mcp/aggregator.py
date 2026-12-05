@@ -60,6 +60,7 @@ def build_aggregator(
             config_holder,
             coordinator=coordinator,
         )
+        coordinator.list_changed_middleware = list_changed_middleware
         from cyt.config import load_config
         from cyt.tiers.config import tier_tool_capture_source
 

@@ -39,7 +39,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -299,7 +299,7 @@ def _parse_agent(raw: str) -> AgentName:
 
 
 @contextmanager
-def _cyt_client_agent_env(agent: AgentName) -> Iterator[None]:
+def _cyt_client_agent_env(agent: AgentName) -> Generator[None]:
     """Isolate harness env and set ``CYT_LAUNCH_AGENT`` like hooks.json does for cyt-client."""
     saved = {name: os.environ.get(name) for name in _HARNESS_ENV_VARS}
     for name in _HARNESS_ENV_VARS:
@@ -357,7 +357,7 @@ def enrich_like_cyt_client(raw: dict[str, Any], *, agent: AgentName) -> dict[str
 
 
 @contextmanager
-def _rules_path_context(rule_path: str | None) -> Iterator[None]:
+def _rules_path_context(rule_path: str | None) -> Generator[None]:
     """Mirror ``cyt-client --rule``: set path before enrich reads prior injection."""
     if rule_path and rule_path.strip():
         set_rules_file_rel_path(rule_path.strip())

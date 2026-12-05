@@ -45,11 +45,16 @@ class ToolSchemaSource(Protocol):
 
 def prepare_tool_entry(server_name: str, tool: ToolSchemaSource) -> dict[str, Any]:
     """Build one catalog entry from a tool object (Rust-backed)."""
+    # MCP Python SDK v2 tool models expose the schema as ``input_schema`` (camelCase is
+    # only the wire alias); agent tool objects and older shapes use ``inputSchema``.
+    input_schema = getattr(tool, "input_schema", None)
+    if not isinstance(input_schema, dict):
+        input_schema = tool.inputSchema
     return _prepare_tool_entry_flat(
         server_name,
         str(tool.name),
         tool.description or "",
-        tool.inputSchema,
+        input_schema,
     )
 
 

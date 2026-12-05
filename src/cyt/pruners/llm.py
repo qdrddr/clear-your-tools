@@ -17,6 +17,7 @@ from cyt.config import (
     llm_minimum_tools,
     llm_score,
     load_config,
+    pruning_stage_timeout_seconds,
     require_proxy_env,
     tools_selector_soft_budget,
 )
@@ -495,6 +496,7 @@ def call_llm(
     cached_content_tokens: int | None = None,
     bulk_index: int = 0,
     selector_kind: str = "unknown",
+    timeout_seconds: float | None = None,
 ) -> tuple[RelevantChunkSelections, StageTokenUsage]:
     del bulk_index, selector_kind
     configure_litellm_quiet()
@@ -506,9 +508,16 @@ def call_llm(
         cached_content_tokens=cached_content_tokens,
     )
 
+    # litellm otherwise waits 600 s (completion) or 6000 s (responses) on a stalled
+    # provider, pinning the hook/proxy worker thread long after the client gave up.
     request_kwargs: dict[str, Any] = {
         "model": settings.model_name,
         "api_key": settings.api_key,
+        "timeout": (
+            timeout_seconds
+            if timeout_seconds is not None
+            else pruning_stage_timeout_seconds({}, "llm")
+        ),
     }
     if settings.base_url:
         request_kwargs["api_base"] = settings.base_url
@@ -524,6 +533,7 @@ def call_llm(
             {"role": "user", "content": user_message},
         ]
         request_kwargs["response_format"] = RelevantChunkSelections
+        request_kwargs["num_retries"] = 1
         request_kwargs.update(_selector_completion_extras(settings))
         response = completion(**request_kwargs)
 
@@ -593,6 +603,7 @@ def _run_llm_selector_bulk(
     cached_content_tokens: int | None = None,
     bulk_index: int = 0,
     selector_kind: str = "unknown",
+    timeout_seconds: float | None = None,
 ) -> tuple[dict[int, int], StageTokenUsage]:
     bulk_tokens = count_llm_request_tokens(
         query,
@@ -609,6 +620,7 @@ def _run_llm_selector_bulk(
         cached_content_tokens=cached_content_tokens,
         bulk_index=bulk_index,
         selector_kind=selector_kind,
+        timeout_seconds=timeout_seconds,
     )
     if bulk_usage.input_tokens == 0:
         bulk_usage = StageTokenUsage(
@@ -644,6 +656,7 @@ def _run_llm_selector_bulks(
     max_workers: int | None = None,
     phase_timer: PhaseTimer | None = None,
     phase_prefix: str = "tools",
+    timeout_seconds: float | None = None,
 ) -> tuple[dict[int, int], StageTokenUsage]:
     merged_scores: dict[int, int] = {}
     total_usage = empty_usage()
@@ -670,6 +683,7 @@ def _run_llm_selector_bulks(
                     cached_content_tokens=_cached_for_bulk(index),
                     bulk_index=index,
                     selector_kind=selector_kind,
+                    timeout_seconds=timeout_seconds,
                 )
             total_usage = total_usage.merge(bulk_usage)
             _merge_selector_scores(merged_scores, bulk_scores)
@@ -695,6 +709,7 @@ def _run_llm_selector_bulks(
                 cached_content_tokens=_cached_for_bulk(index),
                 bulk_index=index,
                 selector_kind=selector_kind,
+                timeout_seconds=timeout_seconds,
             )
 
     work = {
@@ -761,6 +776,7 @@ def llm_select_ids(
         max_workers=max_prune_batch_workers(config),
         phase_timer=phase_timer,
         phase_prefix=phase_prefix,
+        timeout_seconds=pruning_stage_timeout_seconds(config, "llm"),
     )
 
     if total_usage.input_tokens or total_usage.output_tokens:
@@ -928,6 +944,9 @@ def llm_catalog_dict(
 
 
 def main() -> None:
+    from cyt.platform.compat import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Filter JSON items using an LLM on OpenRouter.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--json", help="Input JSON file path")

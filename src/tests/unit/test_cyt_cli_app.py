@@ -11,6 +11,7 @@ import pytest
 from cyt.cli.exit import INTERRUPTED_EXIT_CODE
 from cyt.cli.router import main as router_main
 from cyt.proxy.cli_router import main as installed_main
+from tests.conftest import WORKSPACE_RESOLUTION_ENV_KEYS, isolated_home_env
 
 REPO = Path(__file__).resolve().parents[3]
 APP = REPO / "src" / "cyt" / "cli" / "app.py"
@@ -33,24 +34,16 @@ def test_app_cli_tiers_stats_requires_project(tmp_path: Path) -> None:
     config_path.write_text("tools:\n  tiers:\n    mode: off\n", encoding="utf-8")
     isolated_home = tmp_path / "home"
     isolated_home.mkdir()
+    # ENV is captured at import, so it still holds the developer's IDE workspace variables
+    # (e.g. CURSOR_WORKSPACE_LABEL, which resolves through the tier DB in the user's home).
+    # Drop every variable the workspace resolver reads, then isolate the home: HOME alone is
+    # not enough on Windows, where ``~`` resolves from USERPROFILE.
     env: dict[str, str] = {
-        **ENV,
-        "CYT_CONFIG": str(config_path),
-        "HOME": str(isolated_home),
-        "XDG_CONFIG_HOME": str(isolated_home / ".config"),
-        "PWD": str(tmp_path),
+        key: value for key, value in ENV.items() if key not in WORKSPACE_RESOLUTION_ENV_KEYS
     }
-    for key in (
-        "CYT_WORKSPACE",
-        "CYT_SHELL_WORKSPACE",
-        "CYT_HOOK_CWD",
-        "CYT_TIER_WORKSPACE",
-        "WORKSPACE_FOLDER",
-        "VSCODE_WORKSPACE_FOLDER",
-        "CURSOR_WORKSPACE_FOLDER",
-        "OLDPWD",
-    ):
-        env.pop(key, None)
+    env.update(isolated_home_env(isolated_home))
+    env["CYT_CONFIG"] = str(config_path)
+    env["PWD"] = str(tmp_path)
     result = subprocess.run(
         [sys.executable, str(APP), "tiers", "stats"],
         capture_output=True,

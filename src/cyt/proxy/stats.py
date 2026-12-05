@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
-import shutil
 import sqlite3
 import sys
 import threading
 import time
 from collections import defaultdict
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Concatenate
 from urllib.parse import urlparse
 
 from uuid_extensions import uuid7str
@@ -32,6 +34,7 @@ from cyt.config import (
     provider_nick_for_dns,
     stats_provider_for_entry,
 )
+from cyt.platform.atomic import replace_with_retry
 
 if TYPE_CHECKING:
     from cyt.skills.budget import SkillsGlobalState
@@ -93,6 +96,7 @@ CREATE INDEX IF NOT EXISTS idx_proxy_request_ts ON proxy_request(ts_ms);
 
 EXECUTED_STAGE_FINGERPRINT_STAGES = frozenset({"llm", "rerank", "bm25", "skills"})
 MAX_STATS_BACKUPS = 10
+_BACKUP_BUSY_TIMEOUT_SECONDS = 30.0
 
 
 def expand_db_path(path: str) -> str:
@@ -287,11 +291,50 @@ class ProxyRequestRecord:
         return max(0, self.tool_properties_count_in - self.tool_properties_count_out)
 
 
+def _locked[**P, R](
+    method: Callable[Concatenate[StatsDB, P], R],
+) -> Callable[Concatenate[StatsDB, P], R]:
+    """Serialize a StatsDB method on the instance lock.
+
+    The proxy records every request from worker threads on one shared connection, and a
+    SQLite connection has a single implicit transaction: without the lock one thread's
+    commit would publish another thread's half-written rows.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self: StatsDB, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _atomic_write[**P, R](
+    method: Callable[Concatenate[StatsDB, P], R],
+) -> Callable[Concatenate[StatsDB, P], R]:
+    """Like ``_locked``, and roll the transaction back when the method raises."""
+
+    @functools.wraps(method)
+    def wrapper(self: StatsDB, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._lock:
+            try:
+                return method(self, *args, **kwargs)
+            except BaseException:
+                try:
+                    self._conn.rollback()
+                except sqlite3.Error:
+                    logger.debug("stats rollback failed", exc_info=True)
+                raise
+
+    return wrapper
+
+
 class StatsDB:
     _open_lock = threading.Lock()
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         self._conn = conn
+        self._lock = threading.RLock()
 
     @classmethod
     def init(cls, path: str) -> StatsDB:
@@ -327,6 +370,7 @@ class StatsDB:
         _ensure_proxy_request_columns(conn)
         return cls(conn)
 
+    @_locked
     def close(self) -> None:
         self._conn.close()
 
@@ -422,6 +466,7 @@ class StatsDB:
                 ),
             )
 
+    @_atomic_write
     def record_proxy_request(self, record: ProxyRequestRecord) -> str:
         proxy_id = new_uuid7()
         ts_ms = int(time.time() * 1000)
@@ -491,6 +536,7 @@ class StatsDB:
         logger.debug("recorded proxy_request id=%s upstream_id=%s", proxy_id, upstream_id)
         return proxy_id
 
+    @_atomic_write
     def record_skills_injection(
         self,
         *,
@@ -558,6 +604,7 @@ class StatsDB:
         self._conn.commit()
         return proxy_id
 
+    @_atomic_write
     def record_tools_hook_injection(
         self,
         *,
@@ -660,6 +707,7 @@ class StatsDB:
         self._conn.commit()
         return proxy_id
 
+    @_locked
     def query_skills_injection_tokens(
         self,
         period: str = "all",
@@ -693,6 +741,7 @@ class StatsDB:
             return None
         return now - delta
 
+    @_locked
     def query_distinct_model_identities(
         self,
     ) -> list[tuple[str, str, str | None, str | None]]:
@@ -716,6 +765,7 @@ class StatsDB:
             for row in rows
         ]
 
+    @_locked
     def query_stage_model_tokens(
         self,
         period: str = "all",
@@ -738,6 +788,7 @@ class StatsDB:
         ).fetchall()
         return [(str(row[0]), row[1], str(row[2]), int(row[3] or 0)) for row in rows]
 
+    @_locked
     def query_upstream_saved_tokens(
         self,
         period: str = "all",
@@ -769,6 +820,7 @@ class StatsDB:
         totals = self.query_totals(period)
         return int(totals["skills_in"]) + int(totals["tools_sent_upstream"])
 
+    @_locked
     def query_skills_budget_state(
         self,
         config: dict[str, Any],
@@ -826,6 +878,7 @@ class StatsDB:
             bootstrap=bootstrap,
         )
 
+    @_locked
     def query_totals(self, period: str = "all") -> dict[str, int]:
         cutoff = self._period_cutoff_ms(period)
         where = "WHERE p.ts_ms >= ?" if cutoff is not None else ""
@@ -925,6 +978,7 @@ class StatsDB:
     def query_summary(self, period: str = "all") -> dict[str, int]:
         return self.query_totals(period)
 
+    @_locked
     def query_events(self, limit: int = 20) -> list[dict[str, Any]]:
         rows = self._conn.execute(
             """
@@ -1026,11 +1080,26 @@ class StatsDB:
 
     @staticmethod
     def backup_database(db_path: str) -> str:
-        """Copy the stats DB to a timestamped sibling file; return backup path."""
+        """Back the stats DB up to a timestamped sibling file; return backup path.
+
+        Uses the SQLite online backup API: a plain file copy taken while the proxy or hook
+        daemon is committing can capture a torn page (and never copies the rollback journal).
+        """
         source = Path(expand_db_path(db_path))
+        if not source.is_file():
+            raise FileNotFoundError(source)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         dest = source.with_name(f"{source.stem}_{stamp}{source.suffix}")
-        shutil.copy2(source, dest)
+        tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
+        try:
+            with (
+                closing(sqlite3.connect(str(source), timeout=_BACKUP_BUSY_TIMEOUT_SECONDS)) as src,
+                closing(sqlite3.connect(str(tmp))) as dst,
+            ):
+                src.backup(dst)
+            replace_with_retry(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
         return str(dest)
 
     @staticmethod
@@ -1206,6 +1275,7 @@ class StatsDB:
 
         self._delete_proxy_tree(proxy_ids)
 
+    @_locked
     def rollup_historical(self, *, today: date | None = None) -> RollupResult:
         """Merge pre-today proxy_request rows that share rollup keys into daily aggregates."""
         if today is None:
@@ -1262,6 +1332,7 @@ class StatsDB:
             rows_removed=rows_removed,
         )
 
+    @_locked
     def vacuum(self) -> None:
         """Rebuild the database file and reclaim space freed by deletes."""
         self._conn.execute("VACUUM")
@@ -1370,15 +1441,26 @@ def format_totals(
     return "\n".join(lines)
 
 
+def _event_arrow() -> str:
+    """``→`` when stdout can encode it, else ``->`` (cp1252 pipes on Windows)."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "→".encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        return "->"
+    return "→"
+
+
 def format_events(events: list[dict[str, Any]]) -> str:
     if not events:
         return "(no events)"
+    arrow = _event_arrow()
     lines: list[str] = []
     for ev in events:
         lines.append(
             f"{ev['id']}  {ev['prune_status']}  "
-            f"tools {ev['tool_count_in']}→{ev['tool_count_out']}  "
-            f"tokens {ev['tools_in']}→{ev['tools_out']} (saved {ev['tools_pruned']})  "
-            f"props {ev['tool_properties_count_in']}→{ev['tool_properties_count_out']}",
+            f"tools {ev['tool_count_in']}{arrow}{ev['tool_count_out']}  "
+            f"tokens {ev['tools_in']}{arrow}{ev['tools_out']} (saved {ev['tools_pruned']})  "
+            f"props {ev['tool_properties_count_in']}{arrow}{ev['tool_properties_count_out']}",
         )
     return "\n".join(lines)

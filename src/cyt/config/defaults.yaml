@@ -391,7 +391,7 @@ tools:
     mcpc:
       executable: mcpc # or ~/.nvm/versions/node/v24.6.0/bin/mcpc
       cache:
-        session_refresh_seconds: 1
+        session_refresh_seconds: 15 # one `mcpc --json` spawn per poll; keep well above 1 s
         tools_refresh_seconds: 120
         skills_refresh_seconds: 120
         disk_flush_seconds: 900
@@ -466,7 +466,7 @@ tools:
       min_historical_per_path: 20
       vacuum_after_maintenance: true
     redact_key_patterns:
-      - "(?i)(password|secret|token|api[_-]?key|authorization)"
+      - "(?i)(password|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key|session)"
   tiers:
     mode: shadow
     capture:
@@ -537,11 +537,13 @@ tools:
     rerank:
       model_nick: rerank-qwen3-8b
       score_skills: 0.003
+      timeout_seconds: 30 # per request; keep below the hook client POST timeout (55 s)
       # policy:
       #   system_tool: prune_optional_descriptions
       #   mcp_tool: prune_all_descriptions
     llm:
       model_nick: mercury-2
+      timeout_seconds: 30 # per request (one retry); keep below the hook client POST timeout
       # policy:
       #   system_tool: prune_optional_descriptions
       #   mcp_tool: prune_all_descriptions
@@ -550,7 +552,7 @@ network:
   proxy:
     reverse:
       inject_into_user_message: true # inject pruned MCP tools + skills into latest user turn
-      debug_log_dir: .debug
+      debug_log_dir: ~/.config/cyt/debug # per-user; a relative path resolves against the cwd
       debug_log_max_body_bytes: 1048576
       http2:
         upstream: true # uv pip install h2

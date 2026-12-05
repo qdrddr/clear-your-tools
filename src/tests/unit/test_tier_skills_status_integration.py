@@ -20,6 +20,12 @@ def clear_tier_managers() -> Iterator[None]:
     _managers.clear()
 
 
+@pytest.fixture(autouse=True)
+def _load_cwd_config(monkeypatch: MonkeyPatch) -> None:
+    # These tests chdir into tmp_path and rely on its ./config.yaml (opt-in since F24).
+    monkeypatch.setenv("CYT_LOAD_CWD_CONFIG", "1")
+
+
 def _write_tier_config(tmp_path: Path, db_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config_path.write_text(

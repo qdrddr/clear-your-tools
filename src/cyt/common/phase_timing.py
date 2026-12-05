@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,7 +29,7 @@ class PhaseTimer:
     phases: list[PhaseRecord] = field(default_factory=list)
 
     @contextmanager
-    def measure(self, name: str, **meta: PhaseMetaValue) -> Iterator[None]:
+    def measure(self, name: str, **meta: PhaseMetaValue) -> Generator[None]:
         started = time.perf_counter()
         try:
             yield

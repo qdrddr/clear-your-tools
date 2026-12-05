@@ -153,7 +153,7 @@ def load_pruner_catalog_input(
     """Load a catalog dict from --json or --dir CLI arguments."""
     if json_path:
         try:
-            with open(json_path) as f:
+            with open(json_path, encoding="utf-8") as f:
                 data_loaded: Any = json.load(f)
         except Exception as exc:
             print(f"Error reading JSON: {exc}", file=sys.stderr)

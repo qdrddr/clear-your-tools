@@ -22,11 +22,12 @@ Documentation = "https://github.com/qdrddr/clear-your-tools/tree/main/sdk/python
 PyPI = "https://pypi.org/project/cyt-indexer-sdk/"
 
 [build-system]
-requires = ["maturin==1.13.3"]
+requires = ["maturin==1.16.0"]
 build-backend = "maturin"
 
 [tool.maturin]
 manifest-path = "../rust/cyt-indexer/Cargo.toml"
+default-features = false
 features = ["python"]
 module-name = "cyt_indexer._native"
 python-source = "src"
@@ -34,8 +35,8 @@ include = ["NOTICE", "LICENSE"]
 
 [dependency-groups]
 dev = [
-    "cffi==2.0.0",
-    "maturin==1.13.3",
+    "cffi==2.1.1",
+    "maturin==1.16.0",
 ]
 
 [tool.uv]

@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
@@ -35,9 +36,26 @@ def filter_excluded_cloudflare_tools(tools: list[dict[str, Any]]) -> list[dict[s
     ]
 
 
-def cloudflare_portal_base_url(portal_url: str) -> str:
-    """Normalize configured portal URL to base (without trailing ``/mcp``)."""
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def portal_url_allows_credentials(portal_url: str) -> bool:
+    """CF Access credentials go only to https portals (plain http: loopback only)."""
+    parsed = urlparse(str(portal_url or "").strip())
+    if parsed.scheme == "https":
+        return bool(parsed.hostname)
+    return parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
+
+
+def cloudflare_portal_base_url(portal_url: str, *, for_credentials: bool = False) -> str:
+    """Normalize configured portal URL to base (without trailing ``/mcp``).
+
+    With *for_credentials*, raise ``ValueError`` unless the URL is https (or plain
+    http to a loopback host), so CF Access secrets are never sent in cleartext.
+    """
     normalized = str(portal_url or "").strip().rstrip("/")
+    if for_credentials and normalized and not portal_url_allows_credentials(normalized):
+        raise ValueError("cloudflare portal URL must use https (http only for loopback hosts)")
     if normalized.endswith("/mcp"):
         return normalized[: -len("/mcp")]
     return normalized
@@ -248,7 +266,7 @@ async def fetch_cloudflare_tools_list_async(
     client_secret: str,
 ) -> list[dict[str, Any]]:
     """Run MCP initialize → initialized → tools/list; return normalized tools."""
-    base_url = cloudflare_portal_base_url(portal_url)
+    base_url = cloudflare_portal_base_url(portal_url, for_credentials=True)
     if not base_url:
         raise ValueError("cloudflare portal URL is not configured")
     timeout = httpx.Timeout(60.0, connect=10.0)
@@ -273,7 +291,7 @@ async def fetch_portal_list_servers_async(
     client_secret: str,
 ) -> list[dict[str, Any]]:
     """Internal health probe via ``tools/call portal_list_servers``."""
-    base_url = cloudflare_portal_base_url(portal_url)
+    base_url = cloudflare_portal_base_url(portal_url, for_credentials=True)
     if not base_url:
         raise ValueError("cloudflare portal URL is not configured")
     timeout = httpx.Timeout(60.0, connect=10.0)

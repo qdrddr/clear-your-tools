@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import sys
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -182,35 +185,124 @@ def explicit_denied_tools_for_server(
     return tools
 
 
-def split_catalog_tool_name(catalog_name: str) -> tuple[str, str] | None:
-    """Split cyt-mcp catalog name ``server_tool`` into backend server + tool."""
+def _split_catalog_tool_name_by_server_keys(
+    name: str,
+    server_keys: Iterable[str],
+) -> tuple[str, str] | None:
+    """Resolve ``server_tool`` against known server keys (longest prefix wins)."""
+    keys = {str(key).strip() for key in server_keys if str(key).strip()}
+    for key in sorted(keys, key=len, reverse=True):
+        prefix = f"{key}_"
+        if name.startswith(prefix) and name[len(prefix) :]:
+            return key, name[len(prefix) :]
+    return None
+
+
+def split_catalog_tool_name(
+    catalog_name: str,
+    server_keys: Iterable[str] | None = None,
+) -> tuple[str, str] | None:
+    """Split cyt-mcp catalog name ``server_tool`` into backend server + tool.
+
+    Server keys may contain ``_`` (``brave_search``), so pass *server_keys* when they are
+    known: the longest matching key wins. Without a matching key the name is split on the
+    first underscore.
+    """
     name = str(catalog_name or "").strip()
     if not name or "_" not in name:
         return None
+    if server_keys is not None:
+        resolved = _split_catalog_tool_name_by_server_keys(name, server_keys)
+        if resolved is not None:
+            return resolved
     server, _, tool = name.partition("_")
     if not server or not tool:
         return None
     return server, tool
 
 
-def is_catalog_tool_denied(catalog_name: str, deny_entries: tuple[str, ...] | list[str]) -> bool:
+def resolve_gateway_wrapped_tool(
+    gateway: str,
+    wire_name: str,
+    server_keys: Iterable[str] | None = None,
+) -> tuple[str, str] | None:
+    """Resolve the tool part of ``mcp__<gateway>__<wire_name>``.
+
+    A proxied backend tool is ``<server>_<tool>`` and resolves like a catalog name. A name
+    without ``_`` is the gateway's own meta tool (``get-tool-definitions``), so it resolves
+    to ``(gateway, wire_name)``.
+    """
+    gateway_name = str(gateway or "").strip()
+    name = str(wire_name or "").strip()
+    if not gateway_name or not name:
+        return None
+    parts = split_catalog_tool_name(name, server_keys)
+    if parts is not None:
+        return parts
+    if "_" in name:
+        return None
+    return gateway_name, name
+
+
+def catalog_tool_identity(
+    tool: Mapping[str, object],
+    server_keys: Iterable[str] | None = None,
+) -> tuple[str, str] | None:
+    """Return ``(server, tool)`` for a catalog record.
+
+    Explicit ``server_key`` / ``tool_name`` fields win over splitting the wire name.
+    """
+    server = str(tool.get("server_key") or tool.get("mcp_server") or "").strip()
+    bare = str(tool.get("tool_name") or "").strip()
+    if server and bare:
+        return server, bare
+    return split_catalog_tool_name(str(tool.get("name") or ""), server_keys)
+
+
+def _catalog_identity_candidates(
+    name: str,
+    deny_entries: tuple[str, ...] | list[str],
+    server_keys: Iterable[str] | None,
+) -> list[tuple[str, str]]:
+    """Return ``(server, tool)`` readings of *name* to test against the deny rules.
+
+    Known server keys give one authoritative reading. Otherwise every deny rule whose
+    server is a ``server_`` prefix of the name is a candidate, so rules for servers with
+    underscores in their key (``brave_search/web``) still match ``brave_search_web``.
+    """
+    if server_keys is not None:
+        resolved = _split_catalog_tool_name_by_server_keys(name, server_keys)
+        if resolved is not None:
+            return [resolved]
+    candidates: list[tuple[str, str]] = []
+    first = split_catalog_tool_name(name)
+    if first is not None:
+        candidates.append(first)
+    for rule in parse_mcp_deny_rules(deny_entries):
+        prefix = f"{rule.server}_"
+        if not name.startswith(prefix) or not name[len(prefix) :]:
+            continue
+        candidate = (rule.server, name[len(prefix) :])
+        if candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
+
+
+def is_catalog_tool_denied(
+    catalog_name: str,
+    deny_entries: tuple[str, ...] | list[str],
+    *,
+    server_keys: Iterable[str] | None = None,
+) -> bool:
     name = str(catalog_name or "").strip()
     if not name:
         return False
-    parts = split_catalog_tool_name(name)
-    if parts is None:
-        return False
-    server, tool = parts
-    if is_mcp_tool_denied(server, tool, deny_entries):
-        return True
-    # Single-underscore catalog names (hedl_batch) are also exposed as hedl_hedl_batch.
-    if name.count("_") == 1:
-        agent_visible = f"{server}_{name}"
-        agent_parts = split_catalog_tool_name(agent_visible)
-        if agent_parts is not None:
-            agent_server, agent_tool = agent_parts
-            if is_mcp_tool_denied(agent_server, agent_tool, deny_entries):
-                return True
+    for server, tool in _catalog_identity_candidates(name, deny_entries, server_keys):
+        if is_mcp_tool_denied(server, tool, deny_entries):
+            return True
+        # Single-underscore catalog names (hedl_batch) are also exposed as hedl_hedl_batch.
+        if name.count("_") == 1 and is_mcp_tool_denied(server, name, deny_entries):
+            return True
     return False
 
 
@@ -299,12 +391,25 @@ def _normalize_rule_path_parts(rule_path: str | Path) -> tuple[str, ...]:
     return tuple(part for part in Path(text).parts if part and part != ".")
 
 
+def _case_insensitive_paths() -> bool:
+    """Windows and macOS volumes are case-insensitive by default."""
+    return sys.platform in ("win32", "darwin")
+
+
+def _casefold_parts(parts: tuple[str, ...]) -> tuple[str, ...]:
+    if _case_insensitive_paths():
+        return tuple(part.casefold() for part in parts)
+    return parts
+
+
 def _find_matching_rule_segment_index(
     skill_parts: tuple[str, ...],
     rule_parts: tuple[str, ...],
 ) -> int | None:
     if not rule_parts or len(rule_parts) > len(skill_parts):
         return None
+    skill_parts = _casefold_parts(skill_parts)
+    rule_parts = _casefold_parts(rule_parts)
     for start in range(len(skill_parts) - len(rule_parts) + 1):
         end = start + len(rule_parts)
         if skill_parts[start:end] == rule_parts:
@@ -346,7 +451,37 @@ def skill_path_matches_rule(
         skill.relative_to(rule)
         return True
     except ValueError:
-        return _skill_path_matches_rule_segments(skill, rule_path)
+        pass
+    if _is_same_or_inside_ignoring_case(skill, rule):
+        return True
+    return _skill_path_matches_rule_segments(skill, rule_path)
+
+
+def _same_existing_file(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except (OSError, ValueError):
+        return False
+
+
+def _is_same_or_inside_ignoring_case(skill: Path, rule: Path) -> bool:
+    """Match an absolute rule that differs from *skill* only by letter case.
+
+    ``PosixPath`` comparison is case-sensitive and ``resolve()`` keeps the case the caller
+    typed, so on macOS ``.../skills/Foo`` and ``.../skills/foo`` compare unequal although
+    they are one directory on a case-insensitive volume. The filesystem decides
+    (``samefile``) whenever both paths exist, which keeps case-sensitive volumes exact.
+    """
+    if not _case_insensitive_paths() or not rule.is_absolute() or not skill.is_absolute():
+        return False
+    rule_parts = _casefold_parts(rule.parts)
+    skill_parts = _casefold_parts(skill.parts)
+    if len(rule_parts) > len(skill_parts) or skill_parts[: len(rule_parts)] != rule_parts:
+        return False
+    ancestor = Path(*skill.parts[: len(rule.parts)])
+    if ancestor.exists() and rule.exists():
+        return _same_existing_file(ancestor, rule)
+    return True
 
 
 def _paths_equivalent_for_permission(
@@ -355,7 +490,14 @@ def _paths_equivalent_for_permission(
     *,
     base: Path | None = None,
 ) -> bool:
-    return _resolve_permission_path(left, base=base) == _resolve_permission_path(right, base=base)
+    left_path = _resolve_permission_path(left, base=base)
+    right_path = _resolve_permission_path(right, base=base)
+    if left_path == right_path:
+        return True
+    return len(left_path.parts) == len(right_path.parts) and _is_same_or_inside_ignoring_case(
+        left_path,
+        right_path,
+    )
 
 
 def split_skill_permission_entries(

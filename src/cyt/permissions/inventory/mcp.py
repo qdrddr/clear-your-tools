@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from cyt.permissions.match import (
+    catalog_tool_identity,
     explicit_denied_servers,
     explicit_denied_tools_for_server,
     is_mcp_server_denied,
     is_mcp_tool_denied,
-    split_catalog_tool_name,
 )
 from cyt.permissions.merge import effective_permissions
 from cyt.permissions.paths import (
@@ -22,6 +23,8 @@ from cyt.permissions.paths import (
     mcp_server_defs_path,
     resolve_inventory_agent,
 )
+
+logger = logging.getLogger(__name__)
 
 McpServerSource = Literal["user", "workspace"]
 
@@ -217,7 +220,31 @@ def fetch_catalog_tools_sync(
             ),
         )
     except Exception:
+        # Backend spawn, OAuth and "called from a running loop" failures all land here.
+        # The inventory stays usable without the live catalog, but say why it is empty.
+        logger.warning(
+            "MCP catalog fetch failed for agent=%s scope=%s; listing no MCP tools",
+            agent,
+            scope,
+            exc_info=True,
+        )
         return []
+
+
+def _server_keys_for_inventory(
+    server_name: str,
+    *,
+    agent: str,
+    scope: InventoryScope,
+    workspace_root: Path | None,
+) -> list[str]:
+    """Known backend server keys, so ``brave_search_web`` splits as ``brave_search`` + ``web``."""
+    keys = {server_name} if server_name else set()
+    try:
+        keys.update(load_mcp_server_names(agent=agent, scope=scope, workspace_root=workspace_root))
+    except OSError:
+        logger.debug("Could not read MCP server names for inventory", exc_info=True)
+    return sorted(keys, key=len, reverse=True)
 
 
 def list_mcp_tools_for_server(
@@ -242,12 +269,18 @@ def list_mcp_tools_for_server(
         )
     effective = effective_permissions(agent=policy, workspace_root=workspace_root)
     deny_entries = effective.mcp.deny
+    server_keys = _server_keys_for_inventory(
+        server_name,
+        agent=resolved,
+        scope=scope,
+        workspace_root=workspace_root,
+    )
     items_by_tool: dict[str, McpToolInventoryItem] = {}
     for tool in tools_raw:
         catalog_name = str(tool.get("name") or "").strip()
         if not catalog_name:
             continue
-        parts = split_catalog_tool_name(catalog_name)
+        parts = catalog_tool_identity(tool, server_keys)
         if parts is None:
             continue
         tool_server, tool_name = parts

@@ -52,16 +52,18 @@ def test_run_server_stdio_uses_run_async() -> None:
     server.run_async.assert_awaited_once_with("stdio", show_banner=False)
 
 
-def test_run_server_stdio_skips_background_refresh_when_cache_warmed() -> None:
+def test_run_server_stdio_forces_background_refresh_when_cache_warmed() -> None:
+    """A disk-hydrated cache must still be refreshed live once, or a backend that was down
+    (or not signed in) when the catalog was written never comes back."""
     config = _stdio_config()
-    refresh_calls: list[str] = []
+    refresh_calls: list[object] = []
 
     def _hydrate_warm(cache: RuntimeToolCache, _config: object) -> bool:
         cache.replace([{"name": "tool-a"}])
         return True
 
-    async def _refresh(*_args: object, **_kwargs: object) -> None:
-        refresh_calls.append("refresh")
+    async def _refresh(*_args: object, **kwargs: object) -> None:
+        refresh_calls.append(kwargs.get("force"))
         await asyncio.sleep(0)
 
     async def _run_async(*_args: object, **_kwargs: object) -> None:
@@ -80,7 +82,7 @@ def test_run_server_stdio_skips_background_refresh_when_cache_warmed() -> None:
         server.run_async = AsyncMock(side_effect=_run_async)
         result = asyncio.run(_run_server(config))
     assert result == 0
-    assert refresh_calls == []
+    assert refresh_calls == [True]
     schedule_push.assert_called_once()
 
 

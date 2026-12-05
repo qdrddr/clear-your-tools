@@ -194,6 +194,9 @@ def bm25_catalog_dict(
 
 
 def main() -> None:
+    from cyt.platform.compat import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="BM25-prune catalog chunks locally.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--json", help="Input JSON file path")

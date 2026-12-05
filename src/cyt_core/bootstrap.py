@@ -120,6 +120,9 @@ def bootstrap(*, config: Bm25SdkConfig | dict | None = None) -> AppContext:
     configure_sdk_runtime_defaults()
     configure_sdk_tokenizer_defaults()
     configure_sdk_bm25_defaults(config)
+    from cyt.indexer.version import _warn_once_on_version_mismatch
+
+    _warn_once_on_version_mismatch()
     try:
         from cyt.integrations.executor import wire_executor_runtime
 

@@ -5,10 +5,17 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
+from cyt_client.compat import is_windows
+
 
 def user_home() -> Path:
-    """Return the user home directory, honoring ``HOME`` then ``USERPROFILE``."""
-    for key in ("HOME", "USERPROFILE"):
+    """Return the user home directory, matching ``Path.expanduser()`` on every OS.
+
+    Mirrors ``cyt.common.paths.user_home``: Windows resolves ``~`` from ``USERPROFILE``
+    and ignores ``HOME`` (MSYS2/Cygwin or corporate ``HOME``), POSIX honors ``HOME`` first.
+    """
+    keys = ("USERPROFILE",) if is_windows() else ("HOME", "USERPROFILE")
+    for key in keys:
         raw = os.environ.get(key)
         if raw:
             return Path(raw)

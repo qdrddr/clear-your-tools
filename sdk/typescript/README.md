@@ -2,6 +2,17 @@
 
 TypeScript/Node bindings for the [cyt-indexer](https://crates.io/crates/cyt-indexer) Rust library.
 
+## Supported platforms
+
+Prebuilt bindings are built for Linux with **glibc** and with **musl** (Alpine, `node:*-alpine` images)
+on x64 and arm64, macOS (x64, arm64) and Windows (x64, arm64). At runtime the loader (`native.cjs`)
+picks the `linux-*-gnu` or `linux-*-musl` binding for the running libc.
+The package declares `os` and `cpu`, so npm refuses to install it on other operating systems or CPUs.
+It does not declare `libc`: this is a single package that carries every platform's binding, and npm
+rejects any package with a `libc` field on macOS and Windows, which have no libc family to match.
+If a release does not include the musl bindings, `import 'cyt-indexer-sdk'` fails on Alpine with
+`Cannot find native binding`; use a glibc-based image such as `node:*-slim` there.
+
 ## Development
 
 ```bash

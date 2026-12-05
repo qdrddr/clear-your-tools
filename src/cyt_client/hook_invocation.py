@@ -13,6 +13,7 @@ from cyt_client.hook_executable import (
     build_installed_cyt_client_command,
     build_installed_cyt_daemon_start_command,
     build_uv_run_dev_command,
+    quote_hook_script_path,
 )
 from cyt_client.mcp_entry import (
     CURSOR_WORKSPACE_FOLDER,
@@ -120,31 +121,39 @@ def prefix_command_env(env: dict[str, str], command: str) -> str:
     if is_windows():
         if is_windows_hook_wrapper_command(command):
             return command
-        parts: list[str] = []
-        for key, value in env.items():
-            if any(char in value for char in (" ", '"', "&", "|", "<", ">", "^")):
-                escaped = value.replace('"', '""')
-                parts.append(f'set "{key}={escaped}"')
-            else:
-                parts.append(f"set {key}={value}")
-        if command.lower().endswith(".cmd"):
-            tail = f'call "{command}"'
-        elif any(char in command for char in (" ", "&", "|", "<", ">")):
-            tail = f'"{command}"'
-        else:
-            tail = command
-        return "cmd /c " + " && ".join([*parts, tail])
+        return windows_inline_env_command(env, command)
     prefix = " ".join(f"{key}={value}" for key, value in env.items())
     return f"{prefix} {command}"
 
 
+def windows_inline_env_command(env: dict[str, str], command: str) -> str:
+    """Return ``cmd /c "set "K=V" && <command>"`` for a cmd.exe command line.
+
+    *command* must already be quoted for cmd.exe (see ``quote_for_cmd_exe``) and is appended
+    unchanged. The outer quote pair is the one cmd strips, so ``&&`` stays inside it and a
+    parent shell cannot split the line. ``set "K=V"`` keeps the space before ``&&`` out of
+    the value.
+    """
+    parts: list[str] = []
+    for key, value in env.items():
+        escaped = value.replace('"', '""')
+        parts.append(f'set "{key}={escaped}"')
+    tail = command.strip()
+    bare = tail.strip('"')
+    if bare.lower().endswith(".cmd") and '"' not in bare:
+        # A lone batch file path: ``call`` so cmd returns here and reports its exit code.
+        tail = f'call "{bare}"'
+    return 'cmd /c "' + " && ".join([*parts, tail]) + '"'
+
+
 def _windows_wrapper_env_lines(env: dict[str, str]) -> list[str]:
+    """Emit batch ``set`` lines for Windows hook wrapper scripts (delayed expansion is off)."""
     lines: list[str] = []
     for key, value in env.items():
         if value == CURSOR_WORKSPACE_FOLDER and key == CYT_WORKSPACE_ENV:
             for agent_var in _AGENT_WORKSPACE_ENV_VARS:
                 lines.append(
-                    f'if not defined {key} if defined {agent_var} set "{key}=!{agent_var}!"',
+                    f'if not defined {key} if defined {agent_var} set "{key}=%{agent_var}%"',
                 )
             continue
         escaped = value.replace("%", "%%")
@@ -152,18 +161,43 @@ def _windows_wrapper_env_lines(env: dict[str, str]) -> list[str]:
     return lines
 
 
+_WINDOWS_WRAPPER_UTF8_LINE = "chcp 65001 >nul"
+
+
+def windows_wrapper_text(
+    inner_command: str,
+    *,
+    env: dict[str, str] | None = None,
+    forward_args: bool = False,
+) -> str:
+    """Return the text of a hook ``.cmd`` wrapper, with CRLF line endings.
+
+    Delayed expansion stays off so ``!`` in paths and values is literal; ``%`` is doubled
+    because it is the only character cmd still expands inside a batch line. cmd reads batch
+    files in the console code page, so a wrapper with non-ASCII text switches to UTF-8 first.
+    """
+    lines = ["setlocal DisableDelayedExpansion"]
+    if env:
+        lines.extend(_windows_wrapper_env_lines(env))
+    command = inner_command.replace("%", "%%")
+    lines.append(f"{command} %*" if forward_args else command)
+    if not all(line.isascii() for line in lines):
+        lines.insert(0, _WINDOWS_WRAPPER_UTF8_LINE)
+    return "\r\n".join(["@echo off", *lines]) + "\r\n"
+
+
 def _write_windows_wrapper(
     path: Path,
     inner_command: str,
     *,
     env: dict[str, str] | None = None,
+    forward_args: bool = False,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["@echo off", "setlocal EnableDelayedExpansion"]
-    if env:
-        lines.extend(_windows_wrapper_env_lines(env))
-    lines.append(inner_command)
-    path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
+    from cyt.platform.atomic import atomic_write_text
+
+    text = windows_wrapper_text(inner_command, env=env, forward_args=forward_args)
+    # atomic_write_text does not translate newlines, so the CRLF pairs are written as they are.
+    atomic_write_text(path, text, encoding="utf-8")
 
 
 def install_windows_hook_wrappers(
@@ -215,7 +249,7 @@ def install_windows_cyt_mcp_dev_wrapper(
     """Write ``hooks/cyt/mcp-dev.cmd`` so Cursor MCP spawn uses absolute ``uv`` on Windows."""
     cyt_dir = agent_hooks_cyt_dir(agent)
     cyt_dir.mkdir(parents=True, exist_ok=True)
-    inner = build_uv_run_dev_command(dev_repo_root, CYT_MCP_SCRIPT_REL) + " %*"
+    inner = build_uv_run_dev_command(dev_repo_root, CYT_MCP_SCRIPT_REL)
     wrapper_env = dict(
         hook_env
         or {
@@ -223,7 +257,7 @@ def install_windows_cyt_mcp_dev_wrapper(
         },
     )
     wrapper_path = cyt_dir / WINDOWS_CYT_MCP_DEV_WRAPPER_NAME
-    _write_windows_wrapper(wrapper_path, inner, env=wrapper_env)
+    _write_windows_wrapper(wrapper_path, inner, env=wrapper_env, forward_args=True)
     legacy = cursor_hooks_dir() / LEGACY_WINDOWS_CYT_MCP_DEV_WRAPPER
     if legacy.is_file():
         legacy.unlink()
@@ -274,8 +308,10 @@ def _cursor_hook_client_command(
                 invocation=invocation,
                 hook_env=hook_env,
             )
-            return str(wrappers["client"])
-        return str(hook_shell_wrapper_paths(invocation=invocation)["client"])
+            return quote_hook_script_path(wrappers["client"])
+        return quote_hook_script_path(
+            hook_shell_wrapper_paths(invocation=invocation)["client"],
+        )
     return _inline_cyt_client_command(use_dev=use_dev, dev_repo_root=dev_repo_root)
 
 
@@ -295,8 +331,10 @@ def _cursor_hook_daemon_start_command(
                 invocation=invocation,
                 hook_env=hook_env,
             )
-            return str(wrappers["daemon_start"])
-        return str(hook_shell_wrapper_paths(invocation=invocation)["daemon_start"])
+            return quote_hook_script_path(wrappers["daemon_start"])
+        return quote_hook_script_path(
+            hook_shell_wrapper_paths(invocation=invocation)["daemon_start"],
+        )
     return _inline_cyt_daemon_start_command(use_dev=use_dev, dev_repo_root=dev_repo_root)
 
 

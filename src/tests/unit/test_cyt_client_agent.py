@@ -142,11 +142,19 @@ def test_launch_agent_last_resort(monkeypatch: pytest.MonkeyPatch) -> None:
     assert infer_harness_agent({}) == "codex"
 
 
-def test_codex_home_beats_cursor_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_cursor_payload_beats_global_codex_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A user-level CODEX_HOME is inherited by every hook process, not only Codex's.
     _clear_harness_env(monkeypatch)
     monkeypatch.setenv(CODEX_HOME_ENV, "/Users/me/.codex")
     payload = {"cursor_version": "3.10.17"}
-    assert infer_harness_agent(payload) == "codex"
+    assert infer_harness_agent(payload) == "cursor"
+
+
+def test_claude_project_dir_beats_global_codex_home(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_harness_env(monkeypatch)
+    monkeypatch.setenv(CODEX_HOME_ENV, "/Users/me/.codex")
+    monkeypatch.setenv(CLAUDE_PROJECT_DIR_ENV, "/tmp/project")
+    assert infer_harness_agent({}) == "claude"
 
 
 def test_enrich_hook_payload_sets_cyt_agent(monkeypatch: pytest.MonkeyPatch) -> None:

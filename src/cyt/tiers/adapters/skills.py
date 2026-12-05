@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -9,6 +10,7 @@ if TYPE_CHECKING:
     from cyt.pruners.remote import PrunerSettingsCache
 
 from cyt.common.paths import expand_home_path, is_ephemeral_workspace_path
+from cyt.platform.compat import is_windows
 from cyt.skills.catalog import SkillEntryRef, doc_id_from_path
 from cyt.skills.frontmatter import skill_name_from_frontmatter
 from cyt.skills.search import MatchedSkill
@@ -23,9 +25,26 @@ _EPHEMERAL_SKILL_MARKERS = (
     "/t/tmp/",
     "/private/tmp/",
     "pytest-of-",
-    "\\tmp\\",
-    "\\temp\\",
+    # Default Windows %TEMP% (also the 8.3 ``DAMIEN~1`` form): paths are slash-normalized and
+    # lowercased first. A bare ``/temp/`` would also catch real C:\temp\... or ~/temp projects.
+    "/appdata/local/temp/",
 )
+
+
+def _windows_temp_root() -> str | None:
+    """Normalized ``tempfile.gettempdir()`` on Windows (covers a custom %TEMP%), else None."""
+    if not is_windows():
+        return None
+    root = tempfile.gettempdir().replace("\\", "/").lower().rstrip("/")
+    return f"{root}/" if root else None
+
+
+def _under_temp_dir(normalized: str) -> bool:
+    if any(marker in normalized for marker in _EPHEMERAL_SKILL_MARKERS):
+        return True
+    temp_root = _windows_temp_root()
+    return temp_root is not None and normalized.startswith(temp_root)
+
 
 _SKILL_LOCATION_MARKERS = (
     "/.cursor/skills/",
@@ -43,7 +62,7 @@ def is_ephemeral_skill_path(path: str) -> bool:
         return True
     if is_ephemeral_workspace_path(path):
         return True
-    if not any(marker in normalized for marker in _EPHEMERAL_SKILL_MARKERS):
+    if not _under_temp_dir(normalized):
         return False
     return not any(marker in normalized for marker in _SKILL_LOCATION_MARKERS)
 
@@ -226,7 +245,12 @@ def resolve_skill_doc_id(entity_id: str) -> str | None:
     doc_id = skill_doc_id_from_entity_id(entity_id)
     if doc_id is not None:
         return doc_id
-    if entity_id.startswith(("/", "~")) or is_ephemeral_skill_path(entity_id):
+    # Path.is_absolute() covers drive-qualified Windows paths (C:\...); POSIX is unchanged.
+    if (
+        entity_id.startswith(("/", "~"))
+        or Path(entity_id).is_absolute()
+        or is_ephemeral_skill_path(entity_id)
+    ):
         path = Path(entity_id)
         if path.name.lower() in {"skill.md", "skills.md"} and path.parent.name:
             return path.parent.name.replace("\\", "/").lower()
@@ -569,15 +593,14 @@ def prepare_skill_entry_for_tier_search(entry: SkillEntryRef, tier: Tier) -> Ski
     """Trim skill source before BM25/node search: T1 description, T2 headers-only body."""
     from dataclasses import replace
 
-    if tier in {Tier.DORMANT, Tier.EXTRA_HOT, Tier.HOT}:
+    # Only T1 (COLD) and T2 (ACTIVE) are trimmed; every other tier keeps the full source.
+    if tier not in {Tier.COLD, Tier.ACTIVE}:
         return entry
-    markdown = str(entry.document.get("markdown") or entry.document.get("content") or "")
     if tier == Tier.COLD:
         trimmed = skill_description_only_markdown(entry)
-    elif tier == Tier.ACTIVE:
-        trimmed = _headers_only_markdown(markdown, min_headers=6)
     else:
-        return entry
+        markdown = str(entry.document.get("markdown") or entry.document.get("content") or "")
+        trimmed = _headers_only_markdown(markdown, min_headers=6)
     document = dict(entry.document)
     document["markdown"] = trimmed
     document["content"] = trimmed

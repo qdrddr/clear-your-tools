@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import pytest
 
+from cyt.platform.compat import is_windows
 from cyt.proxy.anthropic import PruneResult
 from cyt.skills import cli as skills_cli
 from cyt.skills.executor_skill import EXECUTOR_SKILL_NAME, executor_skill_match_from_text
@@ -211,7 +212,9 @@ def test_hook_injects_mcpc_agent_tools_block() -> None:
     context = output["hookSpecificOutput"]["additionalContext"]
     assert "<agent-tools" in context
     assert "<server name='Context7'" in context
-    assert "mcpc @ctx7 tools-call resolve-library-id" in context
+    # The session is quoted on Windows, where PowerShell treats a bare @name as splatting.
+    session = "'@ctx7'" if is_windows() else "@ctx7"
+    assert f"mcpc {session} tools-call resolve-library-id" in context
     assert "<json-schema>" in context
 
 

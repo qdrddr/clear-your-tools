@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
 from cyt.pruners.remote import PrunerSettingsCache
+
+# Claude Code subscription logins send an OAuth access token as the bearer. It only works as
+# ``Authorization: Bearer`` on the agent's own requests: handed to a pruner model as an API
+# key it is sent as ``x-api-key`` and rejected with 401, which silently disables pruning.
+OAUTH_BEARER_PREFIXES = ("sk-ant-oat",)
 
 
 def extract_request_upstream_token(headers: Mapping[str, str]) -> str | None:
@@ -21,6 +26,11 @@ def extract_request_upstream_token(headers: Mapping[str, str]) -> str | None:
         if lowered == "x-api-key" and value.strip():
             return value.strip()
     return None
+
+
+def is_oauth_bearer_token(token: str) -> bool:
+    """True when *token* is an OAuth access token rather than a provider API key."""
+    return token.strip().startswith(OAUTH_BEARER_PREFIXES)
 
 
 def resolve_upstream_env_token(
@@ -107,6 +117,19 @@ def _endpoint_upstream_key_var(config: dict[str, Any], endpoint_name: str) -> st
     return lookup_upstream_key_var(config, upstream)
 
 
+def _endpoint_upstream_host(config: dict[str, Any], endpoint_name: str) -> str | None:
+    """Hostname of the upstream that serves *endpoint_name*, when it is known."""
+    from urllib.parse import urlparse
+
+    from cyt.launch.upstream_credentials import upstream_entry_url, upstream_for_endpoint
+
+    upstream = upstream_for_endpoint(config, endpoint_name)
+    if upstream is None:
+        return None
+    host = urlparse(str(upstream_entry_url(upstream) or "")).hostname
+    return host or None
+
+
 def _provider_nick_for_key_var(config: dict[str, Any], key_var: str) -> str | None:
     from cyt.config import provider_registry
 
@@ -172,6 +195,7 @@ def _apply_client_token_to_other_pipeline_keys(
             client_token,
             config=config,
             upstream_key_var=pipeline_key_var,
+            upstream_host=_endpoint_upstream_host(config, endpoint_name),
         )
     return updated
 
@@ -189,11 +213,15 @@ def apply_request_auth_to_pruner_settings(
     updated = cache.with_stage_env_auth(config=config)
     endpoint_key_var = _endpoint_upstream_key_var(config, endpoint_name)
     client_token = extract_request_upstream_token(headers)
+    if client_token and is_oauth_bearer_token(client_token):
+        # Not usable as a pruner API key: keep the keys resolved from the environment.
+        return updated
     if client_token and endpoint_key_var:
         updated = updated.with_request_upstream_auth(
             client_token,
             config=config,
             upstream_key_var=endpoint_key_var,
+            upstream_host=_endpoint_upstream_host(config, endpoint_name),
         )
 
     if client_token:
@@ -211,7 +239,7 @@ def apply_request_auth_to_pruner_settings(
 @contextmanager
 def request_pruner_settings_scope(
     cache: PrunerSettingsCache | None,
-) -> Iterator[PrunerSettingsCache | None]:
+) -> Generator[PrunerSettingsCache | None]:
     """Install request-scoped pruner settings for nested pruning/skills calls."""
     from cyt.pruners.remote import push_request_pruner_settings, reset_request_pruner_settings
 

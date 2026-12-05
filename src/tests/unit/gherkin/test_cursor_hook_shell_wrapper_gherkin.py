@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -16,6 +15,7 @@ from cyt.hook.cli_invocation import (
     install_hook_shell_wrappers,
     repo_root_from_proxy_cli_script,
 )
+from cyt.platform.compat import is_windows
 from cyt_client.rules_file import (
     RULES_REL_PATH,
     is_rules_placeholder_body,
@@ -110,9 +110,7 @@ def then_commands_use_wrappers(gherkin_context: GherkinContext) -> None:
     ]
     for command in commands:
         assert str(command).endswith(wrapper_suffix()) or str(command).endswith(
-            "cyt-hook-daemon-start-dev.cmd"
-            if sys.platform == "win32"
-            else "cyt-hook-daemon-start-dev.sh",
+            "cyt-hook-daemon-start-dev.cmd" if is_windows() else "cyt-hook-daemon-start-dev.sh",
         )
 
 
@@ -201,7 +199,7 @@ def when_wrapper_runs_from_fish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if sys.platform == "win32":
+    if is_windows():
         pytest.skip("fish wrapper scenario is Unix-only")
     if not fish_available():
         pytest.skip("fish not installed")
@@ -377,7 +375,7 @@ def then_hooks_reference_dev_wrappers(gherkin_context: GherkinContext) -> None:
 @then("development shell wrapper scripts should be removed from disk")
 def then_dev_wrappers_removed(gherkin_context: GherkinContext) -> None:
     hooks_dir = gherkin_context.payload["hooks_dir"]
-    if sys.platform == "win32":
+    if is_windows():
         names = ("cyt-client-dev.cmd", "cyt-hook-daemon-start-dev.cmd")
     else:
         names = ("cyt-client-dev.sh", "cyt-hook-daemon-start-dev.sh")
@@ -388,7 +386,7 @@ def then_dev_wrappers_removed(gherkin_context: GherkinContext) -> None:
 @then("production shell wrapper scripts should be removed from disk")
 def then_prod_wrappers_removed(gherkin_context: GherkinContext) -> None:
     hooks_dir = gherkin_context.payload["hooks_dir"]
-    if sys.platform == "win32":
+    if is_windows():
         names = ("cyt-client.cmd", "cyt-hook-daemon-start.cmd")
     else:
         names = ("cyt-client.sh", "cyt-hook-daemon-start.sh")
@@ -425,7 +423,7 @@ def then_hooks_still_reference_dev_wrappers(gherkin_context: GherkinContext) -> 
     hooks_path = gherkin_context.payload["hooks_path"]
     data = json.loads(hooks_path.read_text(encoding="utf-8"))
     assert str(data["hooks"]["beforeSubmitPrompt"][0]["command"]).endswith(
-        "cyt-client-dev.cmd" if sys.platform == "win32" else "cyt-client-dev.sh",
+        "cyt-client-dev.cmd" if is_windows() else "cyt-client-dev.sh",
     )
 
 
@@ -437,7 +435,7 @@ def then_dev_wrappers_remain(gherkin_context: GherkinContext) -> None:
 @then("production shell wrapper scripts should not exist on disk")
 def then_prod_wrappers_absent(gherkin_context: GherkinContext) -> None:
     hooks_dir = gherkin_context.payload["hooks_dir"]
-    if sys.platform == "win32":
+    if is_windows():
         names = ("cyt-client.cmd", "cyt-hook-daemon-start.cmd")
     else:
         names = ("cyt-client.sh", "cyt-hook-daemon-start.sh")

@@ -8,6 +8,7 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import json
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -299,6 +300,10 @@ def test_cli_rule_flag_ignored_for_non_cursor_payload(
         reset_rules_file_rel_path()
 
 
+# Hook workspace paths must be absolute; "/tmp/..." has no drive on Windows.
+_TMP_ROOT = "C:/tmp" if sys.platform == "win32" else "/tmp"
+
+
 def test_enrich_hook_payload_adds_cyt_agent_and_skills(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CYT_LAUNCH_AGENT", "cursor")
     raw = json.dumps(
@@ -306,7 +311,7 @@ def test_enrich_hook_payload_adds_cyt_agent_and_skills(monkeypatch: pytest.Monke
             "hook_event_name": "beforeSubmitPrompt",
             "prompt": "hello",
             "conversation_id": "conv-1",
-            "workspace_roots": ["/tmp/project"],
+            "workspace_roots": [f"{_TMP_ROOT}/project"],
         },
     ).encode()
     enriched = json.loads(enrich_hook_payload(raw))
@@ -322,11 +327,11 @@ def test_enrich_hook_payload_adds_cyt_cwd_from_cwd_only() -> None:
         {
             "hook_event_name": "UserPromptSubmit",
             "prompt": "hello",
-            "cwd": "/tmp/isolated-project",
+            "cwd": f"{_TMP_ROOT}/isolated-project",
         },
     ).encode()
     enriched = json.loads(enrich_hook_payload(raw))
-    assert enriched["cyt"]["cwd"] == "/tmp/isolated-project"
+    assert enriched["cyt"]["cwd"] == f"{_TMP_ROOT}/isolated-project"
     assert "workspace_roots" not in enriched
     assert "cyt" not in enriched["cyt_hook_payload"]
 
@@ -336,13 +341,16 @@ def test_enrich_hook_payload_adds_cyt_cwd_from_workspace_roots() -> None:
         {
             "hook_event_name": "beforeSubmitPrompt",
             "prompt": "hello",
-            "workspace_roots": ["/tmp/project", "/tmp/other"],
+            "workspace_roots": [f"{_TMP_ROOT}/project", f"{_TMP_ROOT}/other"],
         },
     ).encode()
     enriched = json.loads(enrich_hook_payload(raw))
-    assert enriched["cyt"]["cwd"] == "/tmp/project"
-    assert enriched["workspace_roots"] == ["/tmp/project", "/tmp/other"]
-    assert enriched["cyt_hook_payload"]["workspace_roots"] == ["/tmp/project", "/tmp/other"]
+    assert enriched["cyt"]["cwd"] == f"{_TMP_ROOT}/project"
+    assert enriched["workspace_roots"] == [f"{_TMP_ROOT}/project", f"{_TMP_ROOT}/other"]
+    assert enriched["cyt_hook_payload"]["workspace_roots"] == [
+        f"{_TMP_ROOT}/project",
+        f"{_TMP_ROOT}/other",
+    ]
 
 
 def test_enrich_hook_payload_skips_cyt_when_no_workspace_path(
@@ -1231,9 +1239,13 @@ def test_reset_cursor_rules_file_to_placeholder_creates_file_when_absent() -> No
 
 
 def test_cli_passes_debug_header_to_hook_server() -> None:
-    payload = (
-        b'{"hook_event_name":"UserPromptSubmit","prompt":"hello","cwd":"/tmp/isolated-project"}'
-    )
+    payload = json.dumps(
+        {
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "hello",
+            "cwd": f"{_TMP_ROOT}/isolated-project",
+        },
+    ).encode()
     with patch("cyt_client.cli.resolve_hook_url", return_value="http://127.0.0.1:8834/hook/inject"):
         with patch("cyt_client.cli.post_hook_inject", return_value=(200, b"")) as post:
             from cyt_client.cli import main

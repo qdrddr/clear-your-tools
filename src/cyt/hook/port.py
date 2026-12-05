@@ -9,7 +9,6 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.request import urlopen
 
 from cyt.config import default_reverse_port, load_config, resolve_reverse_port
 from cyt.launch.proxy_guard import (
@@ -21,6 +20,7 @@ from cyt.launch.proxy_guard import (
 from cyt.runtime_registry import (
     read_hook_daemon_entries,
 )
+from cyt_client.transport import loopback_urlopen as urlopen
 
 HOOK_CONNECT_PATH = "/hook/connect"
 HOOK_INJECT_PATH = HOOK_CONNECT_PATH  # backward-compatible alias
@@ -39,7 +39,7 @@ def fetch_cyt_health(port: int, *, timeout: float | None = None) -> dict[str, An
     health_timeout = HEALTH_TIMEOUT_SECONDS if timeout is None else timeout
     try:
         with urlopen(url, timeout=health_timeout) as response:
-            code = response.getcode()
+            code = response.status
             if not isinstance(code, int) or code != 200:
                 return None
             payload = json.loads(response.read())
@@ -191,12 +191,17 @@ def find_reusable_hook_port(
     max_attempts: int = 100,
 ) -> int | None:
     """Return a live hook-server port, preferring known registry/config ports."""
+    from cyt.hook.daemon_client import listener_is_trusted
+
     known_ports = collect_known_hook_ports(base_port, entries)
     match = _find_hook_server_in_ports(known_ports, timeout=STATUS_HEALTH_TIMEOUT_SECONDS)
-    if match is not None or not full_scan:
-        return match
-    ports = [base_port + offset for offset in range(max_attempts)]
-    return _find_hook_server_in_ports(ports)
+    if match is None and full_scan:
+        ports = [base_port + offset for offset in range(max_attempts)]
+        match = _find_hook_server_in_ports(ports)
+    # Never reuse (and advertise in pid.json) a look-alike server run by another OS user.
+    if match is not None and not listener_is_trusted(match):
+        return None
+    return match
 
 
 def _find_free_port_batch(ports: list[int]) -> int | None:

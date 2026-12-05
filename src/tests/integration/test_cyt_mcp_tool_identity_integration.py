@@ -37,24 +37,20 @@ def _backend_tools_as_fastmcp() -> list[Tool]:
         schema = raw.get("inputSchema") or {}
         properties = schema.get("properties") if isinstance(schema, dict) else {}
         required = schema.get("required") if isinstance(schema, dict) else []
-
-        def _handler(**kwargs: object) -> dict[str, object]:
-            return dict(kwargs)
-
-        _handler.__name__ = name
-        tool = Tool.from_function(
-            _handler,
-            name=name,
-            description=str(raw.get("description") or ""),
+        parameters: dict[str, Any] = {
+            "type": "object",
+            "properties": properties if isinstance(properties, dict) else {},
+            **({"required": required} if isinstance(required, list) and required else {}),
+        }
+        # fastmcp 4 rejects ``**kwargs`` handlers in Tool.from_function; the catalog build
+        # only reads the MCP wire shape, so a plain Tool carrying the fixture schema suffices.
+        tools.append(
+            Tool(
+                name=name,
+                description=str(raw.get("description") or ""),
+                parameters=parameters,
+            ),
         )
-        mcp_tool = tool.to_mcp_tool()
-        if isinstance(properties, dict):
-            mcp_tool.inputSchema = {
-                "type": "object",
-                "properties": properties,
-                **({"required": required} if isinstance(required, list) and required else {}),
-            }
-        tools.append(tool)
     return tools
 
 

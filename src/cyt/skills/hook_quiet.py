@@ -6,7 +6,7 @@ import contextlib
 import io
 import os
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 
 from cyt.pruners.litellm_quiet import configure_litellm_quiet
 
@@ -17,7 +17,7 @@ def configure_hook_quiet() -> None:
 
 
 @contextlib.contextmanager
-def hook_quiet_stderr(*, active: bool = True) -> Iterator[None]:
+def hook_quiet_stderr(*, active: bool = True) -> Generator[None]:
     """Discard stderr during hook search so libraries cannot leak progress text."""
     if not active:
         yield
@@ -47,7 +47,7 @@ def hook_quiet_stderr(*, active: bool = True) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def hook_safe_stdout(*, active: bool = True) -> Iterator[None]:
+def hook_safe_stdout(*, active: bool = True) -> Generator[None]:
     """Redirect process stdout (fd 1) so only the hook JSON payload uses the real pipe."""
     if not active:
         yield

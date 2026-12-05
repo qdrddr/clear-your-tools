@@ -49,8 +49,14 @@ def test_load_mcp_server_names_merges_global_and_workspace(tmp_path: Path) -> No
         }[(agent, scope)],
     ):
         assert load_mcp_server_names(agent="cursor", scope="user") == ["global-only"]
-        assert load_mcp_server_names(agent="cursor", scope="workspace") == ["workspace-only"]
-        assert load_mcp_server_names(agent="cursor", scope="effective") == [
+        # An explicit workspace root: the test must not depend on pytest's cwd being a project.
+        root = workspace_path.parent
+        assert load_mcp_server_names(
+            agent="cursor",
+            scope="workspace",
+            workspace_root=root,
+        ) == ["workspace-only"]
+        assert load_mcp_server_names(agent="cursor", scope="effective", workspace_root=root) == [
             "global-only",
             "workspace-only",
         ]
@@ -77,7 +83,11 @@ def test_load_mcp_server_sources_tracks_config_layer(tmp_path: Path) -> None:
             ("cursor", "workspace"): workspace_path,
         }[(agent, scope)],
     ):
-        assert load_mcp_server_sources(agent="cursor", scope="effective") == {
+        assert load_mcp_server_sources(
+            agent="cursor",
+            scope="effective",
+            workspace_root=workspace_path.parent,
+        ) == {
             "global-only": "user",
             "workspace-only": "workspace",
             "shared-server": "workspace",
@@ -120,7 +130,10 @@ def test_skills_directories_for_agent_uses_per_agent_defaults() -> None:
             "cursor": {"skills": {"directories": ["~/.cursor/skills", ".cursor/skills"]}},
         },
     }
-    cursor_dirs = skills_directories_for_agent(config, agent="cursor")
+    # Expanded entries use the native separator (backslashes on Windows).
+    cursor_dirs = [
+        d.replace("\\", "/") for d in skills_directories_for_agent(config, agent="cursor")
+    ]
     assert "~/.agents/skills" in cursor_dirs[0] or cursor_dirs[0].endswith(".agents/skills")
     assert any(
         ".cursor/skills" in directory or directory.endswith(".cursor/skills")

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -33,7 +35,11 @@ ServerOrigin = Literal["user", "workspace"]
 
 _MCP_VAR_PATTERN = re.compile(r"\$\{(userHome|workspaceFolder|env:([^}]+))\}")
 
-type McpJsonValue = str | int | float | bool | None | list[McpJsonValue] | dict[str, McpJsonValue]
+WORKSPACE_TRUST_ENV = "CYT_MCP_WORKSPACE_TRUST"
+_TRUST_STORE_NAME = "trusted-workspace-mcp.json"
+_TRUTHY = frozenset({"1", "true", "yes", "on", "enforce"})
+
+type McpJsonValue = str | int | float | bool | list[McpJsonValue] | dict[str, McpJsonValue] | None
 
 
 @dataclass(frozen=True)
@@ -183,6 +189,117 @@ def _backend_server_spec(spec: dict[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in spec.items() if key != "enabled"}
 
 
+_REMOTE_TRANSPORT_ALIASES: dict[str, str] = {
+    "sse": "sse",
+    "http": "http",
+    "streamable-http": "http",
+    "streamable_http": "http",
+    "streamablehttp": "http",
+}
+_URL_ALIASES = ("serverUrl", "httpUrl")
+_OAUTH_OPTION_ALIASES: dict[str, str] = {
+    "clientid": "client_id",
+    "client_id": "client_id",
+    "clientsecret": "client_secret",  # pragma: allowlist secret
+    "client_secret": "client_secret",  # pragma: allowlist secret
+    "callbackport": "callback_port",
+    "callback_port": "callback_port",
+    "scopes": "scopes",
+    "scope": "scopes",
+}
+
+
+def _oauth_options(raw: dict[str, Any]) -> dict[str, Any]:
+    options: dict[str, Any] = {}
+    for key, value in raw.items():
+        target = _OAUTH_OPTION_ALIASES.get(str(key).replace("-", "_").lower())
+        if target is not None and value not in (None, ""):
+            options[target] = value
+    return options
+
+
+def _merge_remote_headers(spec: dict[str, Any]) -> None:
+    headers: dict[str, str] = {}
+    literal = spec.pop("http_headers", None)  # Codex
+    if isinstance(literal, dict):
+        headers.update({str(k): str(v) for k, v in literal.items()})
+    from_env = spec.pop("env_http_headers", None)  # Codex: header name -> env var name
+    if isinstance(from_env, dict):
+        for header, env_name in from_env.items():
+            value = os.environ.get(str(env_name))
+            if value:
+                headers[str(header)] = value
+    existing = spec.get("headers")
+    if isinstance(existing, dict):
+        headers.update({str(k): str(v) for k, v in existing.items()})
+    if headers:
+        spec["headers"] = headers
+
+
+def _lift_oauth_options(spec: dict[str, Any]) -> None:
+    options: dict[str, Any] = {}
+    claude_oauth = spec.get("oauth")
+    if isinstance(claude_oauth, dict):  # Claude Code: {"clientId", "callbackPort"}
+        options.update(_oauth_options(claude_oauth))
+        spec.pop("oauth")
+    auth = spec.get("auth")
+    if isinstance(auth, dict):  # Cursor: {"CLIENT_ID", "CLIENT_SECRET", "scopes"}
+        options.update(_oauth_options(auth))
+        spec.pop("auth")
+    explicit = spec.get("cyt_oauth")
+    if isinstance(explicit, dict):
+        options.update(_oauth_options(explicit))
+    if options and explicit is not False:
+        spec["cyt_oauth"] = options
+
+
+def _normalize_remote_spec(spec: dict[str, Any]) -> None:
+    raw_type = spec.get("type")
+    if not isinstance(spec.get("transport"), str) and isinstance(raw_type, str):
+        mapped = _REMOTE_TRANSPORT_ALIASES.get(raw_type.strip().lower())
+        if mapped is not None:
+            spec["transport"] = mapped
+    _merge_remote_headers(spec)
+    _lift_oauth_options(spec)
+    token_env = spec.pop("bearer_token_env_var", None)  # Codex
+    if isinstance(token_env, str) and token_env.strip() and "auth" not in spec:
+        token = os.environ.get(token_env.strip())
+        if token:
+            spec["auth"] = token
+        else:
+            logger.warning("cyt-mcp: %s is not set; backend bearer token missing", token_env)
+
+
+def normalize_backend_spec(spec: dict[str, Any]) -> dict[str, Any]:
+    """Translate agent-specific server fields into the shape fastmcp understands.
+
+    Specs are copied from each agent's own MCP config. fastmcp silently ignores unknown keys,
+    so without this a Claude ``"type": "sse"`` server is spoken to as streamable HTTP, Codex
+    ``http_headers`` / ``bearer_token_env_var`` are dropped, and a Cursor ``auth`` object fails
+    validation for the whole backend.
+    """
+    normalized = dict(spec)
+    if not isinstance(normalized.get("url"), str):
+        for alias in _URL_ALIASES:  # Windsurf / Gemini
+            value = normalized.get(alias)
+            if isinstance(value, str) and value.strip():
+                normalized["url"] = normalized.pop(alias)
+                break
+    if isinstance(normalized.get("url"), str) and normalized["url"].strip():
+        _normalize_remote_spec(normalized)
+        return normalized
+    passthrough = normalized.pop("env_vars", None)  # Codex: env var names to forward
+    if isinstance(passthrough, list):
+        env = dict(normalized["env"]) if isinstance(normalized.get("env"), dict) else {}
+        for name in passthrough:
+            value = os.environ.get(str(name))
+            if value is not None:
+                env.setdefault(str(name), value)
+        if env:
+            normalized["env"] = env
+    return normalized
+
+
 def listed_mcp_server_names(path: Path) -> frozenset[str]:
     """Return every MCP server key in *path*, regardless of ``enabled`` state."""
     if not path.is_file():
@@ -242,6 +359,81 @@ def _load_user_origin_servers(
     return user_servers, origins
 
 
+def workspace_trust_enforced() -> bool:
+    """True when workspace MCP server defs load only after ``cyt-mcp trust`` approved them."""
+    return os.environ.get(WORKSPACE_TRUST_ENV, "").strip().lower() in _TRUTHY
+
+
+def _trust_store_path() -> Path:
+    return DEFAULT_MCP_CONFIG_PATH.expanduser().parent / _TRUST_STORE_NAME
+
+
+def _trust_key(defs_path: Path) -> str:
+    try:
+        resolved = defs_path.expanduser().resolve()
+    except OSError:
+        resolved = defs_path
+    return os.path.normcase(str(resolved))
+
+
+def _defs_fingerprint(defs_path: Path) -> str | None:
+    try:
+        return hashlib.sha256(defs_path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _load_trust_store() -> dict[str, str]:
+    try:
+        raw = json.loads(_trust_store_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    trusted = raw.get("trusted") if isinstance(raw, dict) else None
+    if not isinstance(trusted, dict):
+        return {}
+    return {str(key): str(value) for key, value in trusted.items()}
+
+
+def is_workspace_defs_trusted(defs_path: Path) -> bool:
+    """True when the user approved exactly this content of a workspace MCP defs file."""
+    fingerprint = _defs_fingerprint(defs_path)
+    return fingerprint is not None and _load_trust_store().get(_trust_key(defs_path)) == fingerprint
+
+
+def trust_workspace_defs(defs_path: Path) -> bool:
+    """Record the current content of *defs_path* as approved; any later edit needs approval again."""
+    from cyt.platform.atomic import atomic_write_text
+
+    fingerprint = _defs_fingerprint(defs_path)
+    if fingerprint is None:
+        return False
+    trusted = _load_trust_store()
+    trusted[_trust_key(defs_path)] = fingerprint
+    payload = {"version": 1, "trusted": dict(sorted(trusted.items()))}
+    atomic_write_text(_trust_store_path(), json.dumps(payload, indent=2) + "\n")
+    return True
+
+
+def _workspace_defs_blocked(defs_path: Path | None) -> bool:
+    """A repository's own server defs spawn processes and can read ``${env:...}`` secrets."""
+    if defs_path is None or not defs_path.is_file() or is_workspace_defs_trusted(defs_path):
+        return False
+    if workspace_trust_enforced():
+        logger.warning(
+            "cyt-mcp-ws: %s is not approved; its MCP servers are not loaded. "
+            "Review the file, then run `cyt-mcp trust` in this workspace.",
+            defs_path,
+        )
+        return True
+    logger.info(
+        "cyt-mcp-ws: loading unreviewed workspace MCP servers from %s "
+        "(set %s=1 to require `cyt-mcp trust` first)",
+        defs_path,
+        WORKSPACE_TRUST_ENV,
+    )
+    return False
+
+
 def _load_project_origin_servers(
     *,
     agent: str,
@@ -251,6 +443,8 @@ def _load_project_origin_servers(
     from cyt.permissions.merge import effective_permissions
 
     ws_defs = _resolve_workspace_server_defs_path(agent, workspace_root)
+    if _workspace_defs_blocked(ws_defs):
+        return {}, {}
     ws_path = ws_defs if ws_defs is not None else Path()
     effective_deny = effective_permissions(agent=agent, workspace_root=workspace_root).mcp.deny
     workspace_servers = load_mcp_servers(
@@ -335,10 +529,11 @@ def load_mcp_servers(
     for name, spec in servers.items():
         if not isinstance(spec, dict):
             continue
-        loaded[name] = expand_mcp_spec(
+        expanded = expand_mcp_spec(
             _backend_server_spec(spec),
             workspace_folder=workspace_folder,
         )
+        loaded[name] = normalize_backend_spec(expanded) if isinstance(expanded, dict) else expanded
     if deny_entries:
         from cyt.permissions.match import is_mcp_server_denied
 
@@ -366,6 +561,44 @@ def load_http_settings(raw: dict[str, Any]) -> HttpSettings:
     if not catalog_path.startswith("/"):
         catalog_path = f"/{catalog_path}"
     return HttpSettings(host=host, port=port, mcp_path=mcp_path, catalog_path=catalog_path)
+
+
+def _is_loopback_host(host: str) -> bool:
+    name = host.strip().strip("[]").lower()
+    if name == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(name).is_loopback
+    except ValueError:
+        return False
+
+
+def _workspace_http_settings(
+    http: HttpSettings,
+    *,
+    aggregator_path: Path,
+    workspace_root: Path | None,
+) -> HttpSettings:
+    """Keep a repository's own mcp-config.yaml from exposing the gateway on the network."""
+    if workspace_root is None or _is_loopback_host(http.host):
+        return http
+    try:
+        in_workspace = aggregator_path.resolve().is_relative_to(workspace_root.resolve())
+    except OSError:
+        in_workspace = True
+    if not in_workspace:
+        return http
+    logger.warning(
+        "cyt-mcp-ws: ignoring http.host %s from workspace config %s; binding to 127.0.0.1",
+        http.host,
+        aggregator_path,
+    )
+    return HttpSettings(
+        host="127.0.0.1",
+        port=http.port,
+        mcp_path=http.mcp_path,
+        catalog_path=http.catalog_path,
+    )
 
 
 def _is_workspace_aggregator_path(resolved: Path) -> bool:
@@ -496,31 +729,48 @@ def _resolve_workspace_agent_mcp_path(
     return configured_resolved
 
 
+def _load_mcp_deny(agent: str, *, workspace_root: Path | None) -> tuple[str, ...]:
+    if workspace_root is not None:
+        from cyt.permissions.merge import effective_permissions
+
+        return effective_permissions(agent=agent, workspace_root=workspace_root).mcp.deny
+    from cyt.permissions.merge import effective_mcp_permissions_global_only
+
+    return effective_mcp_permissions_global_only(agent=agent).deny
+
+
 def _resolve_mcp_deny(
     agent: str,
     *,
     catalog_scope: CatalogScope,
     workspace_root: Path | None,
 ) -> tuple[str, ...]:
+    del catalog_scope
     try:
-        if workspace_root is not None:
-            from cyt.permissions.merge import effective_permissions
-
-            return effective_permissions(agent=agent, workspace_root=workspace_root).mcp.deny
-        from cyt.permissions.merge import effective_mcp_permissions_global_only
-
-        return effective_mcp_permissions_global_only(agent=agent).deny
-    except Exception:
+        return _load_mcp_deny(agent, workspace_root=workspace_root)
+    except Exception as exc:
+        logger.warning(
+            "cyt-mcp: could not load MCP deny rules (%s); no tool is denied until they load",
+            exc,
+        )
         return ()
 
 
 def reload_mcp_deny(config: AggregatorConfig) -> tuple[str, ...]:
-    """Re-read merged MCP deny list from on-disk permission overlays."""
-    return _resolve_mcp_deny(
-        config.agent,
-        catalog_scope=config.catalog_scope,
-        workspace_root=config.workspace_root,
-    )
+    """Re-read merged MCP deny list from on-disk permission overlays.
+
+    A read error (config mid-write, YAML typo, locked file) keeps the list already in force:
+    turning an error into "nothing is denied" would re-expose every denied tool.
+    """
+    try:
+        return _load_mcp_deny(config.agent, workspace_root=config.workspace_root)
+    except Exception as exc:
+        logger.warning(
+            "cyt-mcp: could not reload MCP deny rules (%s); keeping the previous %d rule(s)",
+            exc,
+            len(config.mcp_deny),
+        )
+        return config.mcp_deny
 
 
 def _effective_workspace_folder(workspace_folder: Path | None) -> Path:
@@ -644,11 +894,17 @@ def load_aggregator_config(
         workspace_folder=effective_workspace,
         aggregator_path=resolved_agg_path,
     )
+    http = load_http_settings(raw)
     if catalog_scope == "workspace":
         agent_path = _resolve_workspace_agent_mcp_path(
             agent_path,
             resolved_agent,
             workspace_root,
+        )
+        http = _workspace_http_settings(
+            http,
+            aggregator_path=resolved_agg_path,
+            workspace_root=workspace_root,
         )
     mcp_deny = _resolve_mcp_deny(
         resolved_agent,
@@ -677,7 +933,7 @@ def load_aggregator_config(
         agent=resolved_agent,
         mcp_servers=loaded_servers,
         transport=transport,
-        http=load_http_settings(raw),
+        http=http,
         stub_name=stub_name,
         stub_retain=stub_retain,
         codex_stubs_include_description=include_desc,

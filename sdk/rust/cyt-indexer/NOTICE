@@ -8,12 +8,12 @@ This product includes the following third-party components:
 Dependency graph (Rust, cyt-indexer v2.7.0):
 
   cyt-indexer  (sdk/rust/cyt-indexer/)
-  ├── tantivy ──────────► byteorder, tantivy-fst, utf8-ranges, htmlescape, aho-corasick, memchr, …
+  ├── tantivy ──────────► byteorder, frostem, tantivy-fst, utf8-ranges, htmlescape, aho-corasick, memchr, …
   ├── tiktoken-rs ──────► memchr, aho-corasick, bstr, regex, regex-automata
   ├── chunk-your-tools ─► serde_json ─► memchr
   ├── chunk ────────────► memchr
   ├── [build] cbindgen ─► MPL-2.0 (header generation)
-  └── [dev] cucumber ───► globwalk ─► ignore, walkdir, globset, same-file, winapi-util (Windows)
+  └── [dev] gherkin ────► peg, textwrap, typed-builder, heck, serde_json
 
 ================================================================================
 Runtime dependencies (included in distributed binaries and libraries)
@@ -21,14 +21,14 @@ Runtime dependencies (included in distributed binaries and libraries)
 
 ---
 
-tantivy 0.26.1 (direct dependency; sdk/rust/cyt-indexer/Cargo.toml)
+tantivy 0.27.0 (direct dependency; sdk/rust/cyt-indexer/Cargo.toml)
 Full-text search engine. Licensed under MIT.
 
 - https://github.com/quickwit-oss/tantivy/blob/main/LICENSE
 
 ---
 
-tiktoken-rs 0.12.0 (direct dependency; sdk/rust/cyt-indexer/Cargo.toml)
+tiktoken-rs 0.12.1 (direct dependency; sdk/rust/cyt-indexer/Cargo.toml)
 Token encoding for LLM tokenizers. Licensed under MIT.
 
 - https://github.com/zurawiki/tiktoken-rs/blob/main/LICENSE
@@ -42,7 +42,7 @@ Semantic text chunking. Licensed under Apache-2.0 OR MIT.
 
 ---
 
-serde_json 1.0.150 (direct dependency and via chunk-your-tools)
+serde_json 1.0.154 (direct dependency and via chunk-your-tools)
 JSON serialization. Licensed under Apache-2.0 OR MIT.
 
 - https://github.com/serde-rs/json/blob/master/LICENSE-APACHE
@@ -50,7 +50,7 @@ JSON serialization. Licensed under Apache-2.0 OR MIT.
 
 ---
 
-memchr 2.8.1
+memchr 2.8.3
 Pulled in by: chunk, serde_json (chunk-your-tools), tantivy, tiktoken-rs.
 Dual-licensed under Unlicense and MIT; either license may apply.
 
@@ -60,7 +60,7 @@ Dual-licensed under Unlicense and MIT; either license may apply.
 
 ---
 
-aho-corasick 1.1.4
+aho-corasick 1.1.5
 Pulled in by: tantivy, tiktoken-rs (via regex / bstr).
 Dual-licensed under Unlicense and MIT; either license may apply.
 
@@ -75,6 +75,14 @@ Dual-licensed under Unlicense and MIT; either license may apply.
 
 - https://github.com/BurntSushi/byteorder/blob/master/UNLICENSE
 - https://github.com/BurntSushi/byteorder/blob/master/LICENSE-MIT
+
+---
+
+frostem 1.20260821.8
+Pulled in by: tantivy (English Snowball stemmer).
+Licensed under BSD-3-Clause.
+
+- https://github.com/Xuanwo/frostem
 
 ---
 
@@ -104,7 +112,7 @@ Licensed under Apache-2.0 OR MIT OR MPL-2.0; any one license may apply.
 
 ---
 
-bstr 1.12.3
+bstr 1.14.0
 Pulled in by: tiktoken-rs (via regex-automata / globset paths).
 Licensed under Apache-2.0 OR MIT.
 
@@ -113,7 +121,7 @@ Licensed under Apache-2.0 OR MIT.
 
 ---
 
-regex 1.12.4
+regex 1.13.2
 Pulled in by: tiktoken-rs, tantivy.
 Licensed under Apache-2.0 OR MIT.
 
@@ -122,7 +130,7 @@ Licensed under Apache-2.0 OR MIT.
 
 ---
 
-regex-automata 0.4.14
+regex-automata 0.4.19
 Pulled in by: tiktoken-rs, tantivy (via bstr / regex).
 Licensed under Apache-2.0 OR MIT.
 
@@ -148,60 +156,9 @@ Development dependencies (tests only; not included in release artifacts)
 
 ---
 
-cucumber 0.21.1 (dev dependency; sdk/rust/cyt-indexer/Cargo.toml)
-BDD test framework. Licensed under Apache-2.0 OR MIT.
+gherkin 0.16.0 (dev dependency; sdk/rust/cyt-indexer/Cargo.toml)
+Gherkin feature-file parser used by the BDD integration test harness.
+Dual-licensed under MIT and Apache-2.0; either license may apply.
 
-- https://github.com/cucumber-rs/cucumber/blob/main/LICENSE
-
----
-
-globwalk 0.9.1
-Pulled in by: cucumber (dev).
-Licensed under MIT.
-
-- https://github.com/gilnaa/globwalk/blob/master/LICENSE
-
----
-
-globset 0.4.19
-Pulled in by: cucumber → globwalk → ignore.
-Dual-licensed under Unlicense and MIT; either license may apply.
-
-- https://github.com/BurntSushi/ripgrep/blob/master/UNLICENSE
-- https://github.com/BurntSushi/ripgrep/blob/master/LICENSE-MIT
-
----
-
-ignore 0.4.31
-Pulled in by: cucumber → globwalk.
-Dual-licensed under Unlicense and MIT; either license may apply.
-
-- https://github.com/BurntSushi/ripgrep/blob/master/UNLICENSE
-- https://github.com/BurntSushi/ripgrep/blob/master/LICENSE-MIT
-
----
-
-walkdir 2.5.0
-Pulled in by: cucumber → globwalk → ignore.
-Dual-licensed under Unlicense and MIT; either license may apply.
-
-- https://github.com/BurntSushi/walkdir/blob/master/UNLICENSE
-- https://github.com/BurntSushi/walkdir/blob/master/LICENSE-MIT
-
----
-
-same-file 1.0.6
-Pulled in by: cucumber → globwalk → ignore / walkdir.
-Dual-licensed under Unlicense and MIT; either license may apply.
-
-- https://github.com/BurntSushi/same-file/blob/master/UNLICENSE
-- https://github.com/BurntSushi/same-file/blob/master/LICENSE-MIT
-
----
-
-winapi-util 0.1.11
-Pulled in by: cucumber → globwalk → same-file (Windows targets only).
-Dual-licensed under Unlicense and MIT; either license may apply.
-
-- https://github.com/BurntSushi/winapi-util/blob/master/UNLICENSE
-- https://github.com/BurntSushi/winapi-util/blob/master/LICENSE-MIT
+- https://github.com/cucumber-rs/gherkin/blob/main/LICENSE-MIT
+- https://github.com/cucumber-rs/gherkin/blob/main/LICENSE-APACHE

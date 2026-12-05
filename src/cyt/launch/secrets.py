@@ -13,12 +13,17 @@ from typing import Any
 from cyt.config import load_proxy_env, required_proxy_env_var_names
 from cyt.launch.config import required_launch_env_var_names
 from cyt.launch.upstream import AgentName
+from cyt.platform.compat import is_windows
 from cyt.proxy.setup_wizard import parse_env_file
 from cyt.pruners.remote import PrunerSettingsCache
 
 KEYRING_SERVICE = "cyt"  # macOS Keychain service name for the Python keyring backend
 KEYRING_BLOB_ACCOUNT = "__credentials__"
 CYT_SKIP_KEYRING_ENV = "CYT_SKIP_KEYRING"
+# Windows Credential Manager caps one credential at 2560 bytes, stored as UTF-16 (about
+# 1280 characters). Larger blobs are not attempted; new values go to per-name entries.
+WINDOWS_KEYRING_BLOB_MAX_CHARS = 1200
+_keyring_save_error = ""
 _keyring_cache: dict[str, str] = {}
 _keyring_blob: dict[str, str] | None = None
 _keyring_blob_loaded = False
@@ -39,7 +44,16 @@ def _user_env_path() -> Path:
 
 
 def _env_file_paths() -> tuple[Path, ...]:
-    return (_cwd_env_path(), _user_env_path())
+    """Return credential ``.env`` files in lookup order.
+
+    ``./.env`` belongs to whatever project the user is in (possibly an untrusted
+    clone), so it is only a credential source after ``CYT_LOAD_CWD_ENV=1``.
+    """
+    from cyt.config import cwd_env_enabled
+
+    if cwd_env_enabled():
+        return (_cwd_env_path(), _user_env_path())
+    return (_user_env_path(),)
 
 
 def env_file_source_label(path: Path) -> str:
@@ -56,7 +70,7 @@ def _snapshot_env() -> dict[str, str]:
 
 
 def _read_env_file_value(name: str) -> tuple[str | None, str | None]:
-    """Return (value, source) from ``./.env`` then ``~/.config/cyt/.env``."""
+    """Return (value, source) from ``./.env`` (opt-in) then ``~/.config/cyt/.env``."""
     for path in _env_file_paths():
         values = parse_env_file(path)
         value = values.get(name)
@@ -72,6 +86,7 @@ def clear_keyring_cache() -> None:
     _reconciled_keyring_names.clear()
     _keyring_blob_loaded = False
     globals()["_keyring_blob"] = None
+    globals()["_keyring_save_error"] = ""
     _runtime_credential_sources.clear()
 
 
@@ -150,18 +165,46 @@ def _reconciled_keyring_value(name: str) -> str | None:
     return _keyring_cache.get(name) or None
 
 
+def _keyring_set(keyring: types.ModuleType, account: str, secret: str) -> bool:
+    """Store one keyring entry; remember why it failed (never the secret) for the warning."""
+    try:
+        keyring.set_password(KEYRING_SERVICE, account, secret)
+    except Exception as exc:
+        globals()["_keyring_save_error"] = type(exc).__name__
+        return False
+    return True
+
+
 def _save_keyring_blob(blob: dict[str, str]) -> bool:
     keyring = _import_keyring()
     if keyring is None:
         return False
-    try:
-        keyring.set_password(KEYRING_SERVICE, KEYRING_BLOB_ACCOUNT, _encode_keyring_blob(blob))
-    except Exception:
+    encoded = _encode_keyring_blob(blob)
+    if is_windows() and len(encoded) > WINDOWS_KEYRING_BLOB_MAX_CHARS:
+        globals()["_keyring_save_error"] = "credential blob exceeds the Credential Manager limit"
+        return False
+    if not _keyring_set(keyring, KEYRING_BLOB_ACCOUNT, encoded):
         return False
     globals()["_keyring_blob"] = dict(blob)
     for name, value in blob.items():
         _mark_keyring_reconciled(name, value)
     return True
+
+
+def _save_keyring_entry(name: str, value: str) -> bool:
+    """Store *name* under its own account (the layout :func:`_read_legacy_keyring` reads)."""
+    keyring = _import_keyring()
+    if keyring is None:
+        return False
+    return _keyring_set(keyring, name, value)
+
+
+def _warn_keyring_save_failed(name: str) -> None:
+    reason = _keyring_save_error or "no keyring backend"
+    print(
+        f"cyt: could not save {name} to the OS keyring ({reason}); it is kept for this run only.",
+        file=sys.stderr,
+    )
 
 
 def _read_legacy_keyring(name: str) -> str | None:
@@ -202,8 +245,8 @@ def _read_keyring(name: str) -> str | None:
     # updated credentials via the old keychain account still have the real key
     # there while the migrated blob may retain a stale placeholder.
     if legacy and blob_value and legacy != blob_value:
-        blob[name] = legacy
-        _save_keyring_blob(blob)
+        # Best effort: the per-name slot stays authoritative when the blob cannot be saved.
+        _save_keyring_blob({**blob, name: legacy})
         _mark_keyring_reconciled(name, legacy)
         return legacy
 
@@ -212,9 +255,8 @@ def _read_keyring(name: str) -> str | None:
         return blob_value
 
     if legacy:
-        blob[name] = legacy
         _mark_keyring_reconciled(name, legacy)
-        _save_keyring_blob(blob)
+        _save_keyring_blob({**blob, name: legacy})
         return legacy
 
     _mark_keyring_reconciled(name, None)
@@ -222,9 +264,16 @@ def _read_keyring(name: str) -> str | None:
 
 
 def _write_keyring(name: str, value: str) -> bool:
-    blob = _ensure_keyring_blob_loaded()
-    blob[name] = value
-    if not _save_keyring_blob(blob):
+    # Copy first: a failed save must not leave the cached blob holding an unsaved value.
+    blob = {**_ensure_keyring_blob_loaded(), name: value}
+    if _save_keyring_blob(blob):
+        # _read_keyring prefers a per-name entry that disagrees with the blob, so a stale
+        # one left by an earlier fallback save would revert this value on the next run.
+        legacy = _read_legacy_keyring(name)
+        if legacy is not None and legacy != value:
+            _save_keyring_entry(name, value)
+    elif not _save_keyring_entry(name, value):
+        _warn_keyring_save_failed(name)
         return False
     _mark_keyring_reconciled(name, value)
     return True
@@ -352,7 +401,7 @@ def resolve_credential(
 
     Resolution order:
     1. Shell / terminal environment (exports take precedence over ``.env`` files)
-    2. ``./.env``, then ``~/.config/cyt/.env``
+    2. ``./.env`` (only with ``CYT_LOAD_CWD_ENV=1``), then ``~/.config/cyt/.env``
     3. OS keyring (``cyt`` service, single blob entry)
     4. Interactive prompt; saved to keyring when possible, else current process env
 
@@ -560,7 +609,7 @@ def ensure_wizard_credentials(
 
     if missing:
         vars_block = "\n".join(f"\t{name}" for name in missing)
-        env_locations = "\n".join(f"\t{p}" for p in (_cwd_env_path(), _user_env_path()))
+        env_locations = "\n".join(f"\t{p}" for p in _env_file_paths())
         raise SystemExit(
             f"Required environment variable(s) not set:\n{vars_block}\n"
             f"Export them in the shell or define them in\n{env_locations}\n"
@@ -602,7 +651,7 @@ def ensure_named_credentials(
 
     if missing and require_all:
         vars_block = "\n".join(f"\t{name}" for name in missing)
-        env_locations = "\n".join(f"\t{p}" for p in (_cwd_env_path(), _user_env_path()))
+        env_locations = "\n".join(f"\t{p}" for p in _env_file_paths())
         raise SystemExit(
             f"Required environment variable(s) not set:\n{vars_block}\n"
             f"Export them in the shell or define them in\n{env_locations}\n"

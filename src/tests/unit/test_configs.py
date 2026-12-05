@@ -48,7 +48,11 @@ def test_resolve_config_path_explicit(isolated_config_paths: dict[str, Path]) ->
     assert configs.resolve_config_path(explicit) == explicit
 
 
-def test_resolve_config_path_prefers_cwd(isolated_config_paths: dict[str, Path]) -> None:
+def test_resolve_config_path_prefers_cwd(
+    isolated_config_paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(configs.CWD_CONFIG_OPT_IN_VAR, "1")
     cwd_config = isolated_config_paths["cwd_config"]
     cwd_config.write_text("defaults:\n  is_persistent: false\n", encoding="utf-8")
     assert configs.resolve_config_path(None) == cwd_config
@@ -161,7 +165,11 @@ def test_load_config_honors_skip_migrate_env(
     assert "cyt" not in written
 
 
-def test_load_config_uses_cwd_config(isolated_config_paths: dict[str, Path]) -> None:
+def test_load_config_uses_cwd_config(
+    isolated_config_paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(configs.CWD_CONFIG_OPT_IN_VAR, "1")
     cwd_config = isolated_config_paths["cwd_config"]
     cwd_config.write_text(
         "network:\n  proxy:\n    reverse:\n      port: 9999\n",
@@ -514,7 +522,9 @@ def test_remote_pruning_pipeline_configured_requires_user_models() -> None:
 
 def test_load_user_config_overlay_reads_on_disk_only(
     isolated_config_paths: dict[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv(configs.CWD_CONFIG_OPT_IN_VAR, "1")
     cwd_config = isolated_config_paths["cwd_config"]
     cwd_config.write_text("network:\n  proxy:\n    reverse:\n      port: 7777\n", encoding="utf-8")
 

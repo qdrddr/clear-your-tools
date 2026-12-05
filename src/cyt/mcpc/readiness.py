@@ -11,12 +11,14 @@ from cyt.config import (
     uses_mcpc_tool_catalog,
 )
 from cyt.mcpc.cli import mcpc_available, run_mcpc_json
+from cyt.mcpc.session_health import mcpc_login_hint, sessions_needing_login
 
 McpcSessionsProbe = Literal["ok", "empty", "unavailable"]
 
 MCPC_INSTALL_HINT = "Please install mcpc: npm install -g @apify/mcpc"
 MCPC_EMPTY_SESSIONS_HINT = (
-    "Add at least one mcpc session, for example: mcpc connect https://mcp.context7.com/mcp @cn7"
+    "Add at least one mcpc session, for example: mcpc connect https://mcp.context7.com/mcp @cn7 "
+    "(for an OAuth server run `mcpc login <server-url>` first)"
 )
 
 
@@ -24,8 +26,13 @@ def probe_mcpc_sessions(
     config: dict[str, Any] | None = None,
     *,
     quick: bool = False,
+    login_hints: list[str] | None = None,
 ) -> McpcSessionsProbe | None:
-    """Probe ``mcpc --json`` sessions when hook catalog source is mcpc."""
+    """Probe ``mcpc --json`` sessions when hook catalog source is mcpc.
+
+    When *login_hints* is given, a full probe appends one hint per session that needs
+    ``mcpc login``. The list belongs to the caller, so concurrent probes do not share state.
+    """
     cfg = config or load_config()
     if not uses_mcpc_tool_catalog(cfg):
         return None
@@ -47,6 +54,11 @@ def probe_mcpc_sessions(
 
     if not sessions:
         return "empty"
+    if login_hints is not None:
+        sessions_raw = [cast(dict[str, Any], item) for item in sessions if isinstance(item, dict)]
+        login_hints.extend(
+            mcpc_login_hint(session) for session in sessions_needing_login(sessions_raw)
+        )
     return "ok"
 
 
@@ -59,7 +71,8 @@ def report_mcpc_hook_readiness(
     """Print MCPC readiness hints to stderr when hook uses the mcpc catalog."""
     if unattended:
         return
-    probe = probe_mcpc_sessions(config, quick=quick)
+    login_hints: list[str] = []
+    probe = probe_mcpc_sessions(config, quick=quick, login_hints=login_hints)
     if probe is None:
         return
     if probe == "unavailable":
@@ -67,6 +80,9 @@ def report_mcpc_hook_readiness(
         return
     if probe == "empty":
         print(MCPC_EMPTY_SESSIONS_HINT, file=sys.stderr)
+        return
+    for hint in login_hints:
+        print(hint, file=sys.stderr)
 
 
 def mcpc_hook_catalog_usable(

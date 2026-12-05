@@ -14,11 +14,17 @@ from cyt.launch.upstream_credentials import (
     is_canonical_upstream,
     upstream_for_endpoint,
 )
+from cyt_client.hook_executable import find_executable_in_dirs, reject_cmd_shim_unsafe_args
 
-_CLAUDE_CANDIDATES = (
-    Path.home() / ".local" / "bin" / "claude",
-    Path.home() / ".claude" / "local" / "claude",
-)
+
+def _claude_candidate_dirs() -> tuple[Path, ...]:
+    """Install locations to try when ``claude`` is not on PATH (read at call time)."""
+    home = Path.home()
+    return (
+        home / ".local" / "bin",
+        home / ".claude" / "local",
+    )
+
 
 # OAuth env vars override ANTHROPIC_AUTH_TOKEN in interactive Claude Code sessions.
 _CLAUDE_OAUTH_ENV_VARS = (
@@ -37,9 +43,9 @@ def find_claude() -> str:
     """Locate the Claude Code CLI binary."""
     if found := shutil.which("claude"):
         return found
-    for candidate in _CLAUDE_CANDIDATES:
-        if candidate.is_file():
-            return str(candidate)
+    # The native installer puts claude(.exe) here; PATH is stale until the shell restarts.
+    if found := find_executable_in_dirs("claude", _claude_candidate_dirs()):
+        return found
     raise SystemExit(
         "Claude Code CLI not found. Install it or add `claude` to PATH.",
     )
@@ -124,6 +130,7 @@ def run(
         use_proxy=use_proxy,
         switch_provider=switch_provider,
     )
+    reject_cmd_shim_unsafe_args(claude, agent_args, label="claude")
     try:
         result = subprocess.run([claude, *agent_args], env=env, check=False)
     except KeyboardInterrupt:

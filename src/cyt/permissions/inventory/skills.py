@@ -44,7 +44,8 @@ def _inventory_layers(scope: InventoryScope) -> tuple[PermissionScope, ...]:
 def _read_frontmatter(path: Path) -> str | None:
     try:
         text = path.read_text(encoding="utf-8")
-    except OSError:
+    except (OSError, UnicodeDecodeError):
+        # Binary skill assets (images, PDFs) have no frontmatter; fall back to the path.
         return None
     if not text.startswith("---"):
         return None

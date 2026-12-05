@@ -34,7 +34,9 @@ import_a="${lib_dir}/libcyt_indexer.a"
 
 [[ -f "$dll" ]] || die "expected DLL missing: $dll"
 
-if [[ -f "$import_a" ]]; then
+# Reuse the import library only while it is at least as new as the DLL: a rebuilt
+# DLL can export symbols an older import library does not know about.
+if [[ -f "$import_a" && ! "$dll" -nt "$import_a" ]]; then
 	if [[ -n "$native_dir" ]]; then
 		mkdir -p "$native_dir"
 		cp -f "$import_a" "${native_dir}/libcyt_indexer.a"

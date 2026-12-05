@@ -11,7 +11,7 @@ from fastmcp.tools.base import ToolResult
 from mcp.types import CallToolRequestParams
 
 from cyt_mcp.catalog import catalog_tools_content_hash
-from cyt_mcp.config import AggregatorConfig, load_known_mcp_server_keys
+from cyt_mcp.config import AggregatorConfig
 from cyt_mcp.config_holder import ConfigHolder
 from cyt_mcp.runtime_cache import RuntimeToolCache
 from cyt_mcp.search import is_meta_tool
@@ -35,11 +35,13 @@ def _resolve_tool_identity(
     cache: RuntimeToolCache,
     tool_name: str,
     *,
-    project_root: str | None = None,
+    server_keys: list[str],
 ) -> tuple[str, str]:
-    server_keys = load_known_mcp_server_keys(
-        project_root=project_root,
-    )
+    """Backend identity of *tool_name*, split with the gateway's own server keys.
+
+    The keys come from the active config: reloading MCP defs and permissions from disk on
+    every call blocked the event loop and always read the ``cursor`` agent's files.
+    """
     for entry in cache.snapshot():
         if str(entry.get("name") or "") != tool_name:
             continue
@@ -106,15 +108,14 @@ class ToolUseFeedbackMiddleware(Middleware):
                 active_holder = (
                     runtime.config_holder if runtime is not None else self._config_holder
                 )
-                project_root = (
-                    str(active_config.workspace_root.expanduser().resolve())
-                    if active_config.workspace_root is not None
-                    else None
-                )
                 mcp_server, bare_tool = _resolve_tool_identity(
                     active_cache,
                     tool_name,
-                    project_root=project_root,
+                    server_keys=sorted(
+                        (str(key).strip() for key in active_config.mcp_servers if str(key).strip()),
+                        key=len,
+                        reverse=True,
+                    ),
                 )
                 input_schema = _input_schema_for_tool(active_cache, tool_name)
                 catalog_hash = catalog_tools_content_hash(active_cache.snapshot())

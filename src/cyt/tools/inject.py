@@ -58,7 +58,18 @@ def _agent_tools_description(
 def _xml_single_quoted_attr(value: str) -> str:
     escaped = json.dumps(value, ensure_ascii=False)[1:-1]
     escaped = escaped.replace('\\"', '"')
-    return escaped.replace("&", "&amp;").replace("'", "&apos;")
+    escaped = escaped.replace("&", "&amp;").replace("'", "&apos;")
+    # Names and descriptions come from third-party MCP servers: without this a description
+    # holding ``</tool></agent-tools>`` would look like the end of the injected block.
+    return escaped.replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _escape_json_angle_brackets(text: str) -> str:
+    """Write ``<``/``>`` as JSON unicode escapes so untrusted payloads cannot form tags.
+
+    Angle brackets only occur inside JSON strings, so readers still decode the same value.
+    """
+    return text.replace("<", "\\u003c").replace(">", "\\u003e")
 
 
 def _agent_tools_open_tag(
@@ -207,7 +218,12 @@ def _format_examples_block(tool: dict[str, Any]) -> str:
     schema = _tool_input_schema(tool)
     if schema:
         examples = entangle_examples_with_schema(examples, schema)
-    return format_examples_block(examples, max_chars=max_chars)
+    block = format_examples_block(examples, max_chars=max_chars)
+    if not block:
+        return ""
+    # Example payloads come from past tool calls: escape them, keep the wrapper tags.
+    lines = block.split("\n")
+    return "\n".join([lines[0], *map(_escape_json_angle_brackets, lines[1:-1]), lines[-1]])
 
 
 def format_tool_item(
@@ -229,9 +245,11 @@ def format_tool_item(
     needs_definitions = injection_needs_definitions_lookup(tool)
     lines = [_tool_open_tag(name, description)]
     if needs_definitions:
-        lines.append(format_get_tool_definitions_hint(name))
+        lines.append(_escape_json_angle_brackets(format_get_tool_definitions_hint(name)))
     elif schema:
-        lines.append(minimize_json_single_quotes({"input_schema": schema}))
+        lines.append(
+            _escape_json_angle_brackets(minimize_json_single_quotes({"input_schema": schema})),
+        )
     elif tier_label in {"t2", "t3", "t4"} and backend_schema_is_empty(backend):
         lines.append(
             minimize_json_single_quotes({"input_schema": explicit_empty_object_schema()}),

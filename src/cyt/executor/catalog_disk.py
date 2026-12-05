@@ -5,14 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import os
 import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from cyt.platform.compat import is_windows
+from cyt.platform.atomic import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -193,16 +192,13 @@ def write_disk_catalog(
         envelope["connections_health"] = next_connections_health
         envelope["connections_health_hash"] = next_connections_health_hash
     data = json.dumps(envelope, ensure_ascii=False, indent=2)
-    replaced = False
     try:
         tmp_path.write_text(data, encoding="utf-8")
-        if is_windows() and path.exists():
-            path.unlink()
-        os.replace(tmp_path, path)
-        replaced = True
+        # os.replace overwrites on every OS; unlinking first would leave readers a window with
+        # no catalog and lose the old one if the rename then failed.
+        replace_with_retry(tmp_path, path)
     finally:
-        if not replaced:
-            tmp_path.unlink(missing_ok=True)
+        tmp_path.unlink(missing_ok=True)
     action = "disk_write_updated" if existing is not None else "disk_write_created"
     logger.info(
         "executor catalog %s slug=%s catalog_content_hash=%s tool_count=%d executor=%s health=%s",

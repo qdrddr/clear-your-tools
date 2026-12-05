@@ -12,7 +12,7 @@ from typing import Any
 from cyt.common.paths import is_ephemeral_workspace_path
 from cyt.tiers.config import resolve_project_root_path
 from cyt.tool_examples.config import examples_active, tool_examples_config
-from cyt.tool_examples.flatten import flatten_args
+from cyt.tool_examples.flatten import flatten_args, redact_args
 from cyt.tool_examples.identity import is_valid_tool_example_identity
 from cyt.tool_examples.maintenance import valid_paths_for_capture
 from cyt.tool_examples.store import ToolExamplesStore
@@ -49,7 +49,8 @@ def record_tool_examples_capture(
             mcp_server,
             tool_name,
             input_schema,
-            args,
+            # The raw call is stored too (input_json): never persist it unredacted.
+            redact_args(args, redact_key_patterns=cfg.redact_key_patterns),
             flattened=flattened,
         )
     finally:

@@ -28,6 +28,7 @@ from cyt.executor.runtime import (
     load_config,
     tools_hook_executor_cache_settings,
 )
+from cyt.proxy.tls_trust import httpx_verify
 
 logger = logging.getLogger(__name__)
 
@@ -476,17 +477,33 @@ def _auth_headers(token: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _delta_changed(delta: EligibilityDelta | None) -> bool:
+    return delta is not None and bool(delta.newly_eligible or delta.newly_ineligible)
+
+
+def executor_http_client(*, base_url: str, token: str | None) -> httpx.AsyncClient:
+    """HTTP client for the executor API (auth header, timeouts, OS trust store)."""
+    return httpx.AsyncClient(
+        base_url=base_url.rstrip("/"),
+        headers=_auth_headers(token),
+        timeout=httpx.Timeout(60.0, connect=10.0),
+        verify=httpx_verify(),
+    )
+
+
 async def fetch_connections_async(
     *,
     base_url: str,
     token: str | None,
+    client: httpx.AsyncClient | None = None,
 ) -> list[dict[str, Any]]:
-    headers = _auth_headers(token)
-    timeout = httpx.Timeout(60.0, connect=10.0)
-    async with httpx.AsyncClient(headers=headers, timeout=timeout) as client:
-        response = await client.get(f"{base_url.rstrip('/')}{_CONNECTIONS_PATH}")
-        response.raise_for_status()
-        listed = response.json()
+    """GET the connection list; reuses *client* when given, else opens a one-shot client."""
+    if client is None:
+        async with executor_http_client(base_url=base_url, token=token) as owned:
+            return await fetch_connections_async(base_url=base_url, token=token, client=owned)
+    response = await client.get(f"{base_url.rstrip('/')}{_CONNECTIONS_PATH}")
+    response.raise_for_status()
+    listed = response.json()
     if not isinstance(listed, list):
         raise ValueError("executor /api/connections response must be a JSON array")
     return [item for item in listed if isinstance(item, dict)]
@@ -539,44 +556,39 @@ async def refresh_connection_health_async(
     probe_concurrency = concurrency or int(cache_settings.get("health_probe_concurrency") or 4)
     probe_concurrency = max(1, probe_concurrency)
 
-    bootstrap = await fetch_connections_async(base_url=base_url, token=token)
-    working = copy.deepcopy(connections_list_to_dict(bootstrap))
-    probe_queue = list(working.keys())
-
-    if probe_queue:
-        headers = _auth_headers(token)
-        timeout = httpx.Timeout(60.0, connect=10.0)
+    # One client (one connection pool) for the whole cycle: this runs every second by default.
+    async with executor_http_client(base_url=base_url, token=token) as client:
+        bootstrap = await fetch_connections_async(base_url=base_url, token=token, client=client)
+        working = copy.deepcopy(connections_list_to_dict(bootstrap))
+        probe_queue = list(working.keys())
         semaphore = asyncio.Semaphore(probe_concurrency)
-        async with httpx.AsyncClient(
-            base_url=base_url.rstrip("/"),
-            headers=headers,
-            timeout=timeout,
-        ) as client:
 
-            async def probe_one(key: ConnectionKey) -> None:
-                async with semaphore:
-                    result = await probe_connection_health_async(client, key)
-                if result is None:
-                    return
-                conn = working.get(key)
-                if conn is not None:
-                    _merge_probe_result(conn, result)
+        async def probe_one(key: ConnectionKey) -> None:
+            async with semaphore:
+                result = await probe_connection_health_async(client, key)
+            if result is None:
+                return
+            conn = working.get(key)
+            if conn is not None:
+                _merge_probe_result(conn, result)
 
-            for offset in range(0, len(probe_queue), probe_concurrency):
-                end = offset + probe_concurrency
-                wave = probe_queue[offset:end]
-                await asyncio.gather(*(probe_one(key) for key in wave))
-                wave_snapshot = ConnectionHealthSnapshot(
-                    connections=copy.deepcopy(working),
-                    healthy_connections=build_healthy_connections(working),
-                    updated_at=time.monotonic(),
-                    loaded=True,
-                )
-                apply_health_snapshot(slug, wave_snapshot, config=cfg, update_flapping=True)
+        for offset in range(0, len(probe_queue), probe_concurrency):
+            end = offset + probe_concurrency
+            wave = probe_queue[offset:end]
+            await asyncio.gather(*(probe_one(key) for key in wave))
+            wave_snapshot = ConnectionHealthSnapshot(
+                connections=copy.deepcopy(working),
+                healthy_connections=build_healthy_connections(working),
+                updated_at=time.monotonic(),
+                loaded=True,
+            )
+            apply_health_snapshot(slug, wave_snapshot, config=cfg, update_flapping=True)
 
-    final_list = await fetch_connections_async(base_url=base_url, token=token)
+        final_list = await fetch_connections_async(base_url=base_url, token=token, client=client)
     snapshot, delta = apply_connections_full_replace(slug, final_list, config=cfg)
-    logger.info(
+    # Per-cycle noise stays at debug; a change in eligibility is worth an info line.
+    logger.log(
+        logging.INFO if _delta_changed(delta) else logging.DEBUG,
         "executor connection health refreshed connections=%d healthy_connections=%d",
         len(snapshot.connections),
         len(snapshot.healthy_connections),

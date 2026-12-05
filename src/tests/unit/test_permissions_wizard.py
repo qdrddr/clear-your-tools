@@ -84,6 +84,7 @@ def test_run_permissions_wizard_no_wizard_flag_exits(tmp_path: Path) -> None:
 
 def test_print_bundle_proposals_lists_tools_and_skills(
     capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
 ) -> None:
     bundle = TierProposalBundle(
         tier="T1",
@@ -93,22 +94,22 @@ def test_print_bundle_proposals_lists_tools_and_skills(
                 tool="alpha",
                 entity_id="x",
                 tier="T1",
-                server_config_path="/tmp/mcp/cursor.json",
+                server_config_path=str(tmp_path / "mcp" / "cursor.json"),
                 server_config_line=12,
             ),
         ],
         skills=[
             SkillProposal(
                 name="explain-simply",
-                path=Path("/tmp/skill/SKILL.md"),
+                path=tmp_path / "skill" / "SKILL.md",
                 entity_id="y",
                 tier="T1",
-                discovery_config_path="/tmp/config.yaml",
+                discovery_config_path=str(tmp_path / "config.yaml"),
                 discovery_directory=".agents/skills",
             ),
         ],
     )
-    _print_bundle_proposals(bundle, workspace_root=Path("/tmp"))
+    _print_bundle_proposals(bundle, workspace_root=tmp_path)
     captured = capsys.readouterr()
     assert "Proposed T1 disables:" in captured.out
     assert "tool srv/alpha  (mcp/cursor.json:L12)" in captured.out

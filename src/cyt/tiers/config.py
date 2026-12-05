@@ -201,62 +201,20 @@ def tier_disk_flush_seconds(cfg: dict[str, Any]) -> float:
     return 900.0
 
 
-def resolve_git_toplevel(path: Path) -> Path | None:
-    """Return git repository root for *path*, or *path* when not inside a repo."""
+_GIT_TOPLEVEL_TIMEOUT_SECONDS = 2.0
+
+
+def _resolved_dir(path: Path) -> Path | None:
     try:
         resolved = path.expanduser().resolve()
     except OSError:
         return None
-    if not resolved.is_dir():
-        resolved = resolved.parent
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=0.2,
-            check=False,
-        )
-        if result.returncode == 0:
-            top = result.stdout.strip()
-            if top:
-                return Path(top).expanduser().resolve()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    current = resolved
-    for _ in range(64):
-        if (current / ".git").exists():
-            return current.resolve()
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    return resolved if resolved.is_dir() else None
+    return resolved if resolved.is_dir() else resolved.parent
 
 
-def _resolve_git_repo_root(path: Path) -> Path | None:
-    """Return git repository root for *path*, or None when not inside a repo."""
-    try:
-        resolved = path.expanduser().resolve()
-    except OSError:
-        return None
-    if not resolved.is_dir():
-        resolved = resolved.parent
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=0.2,
-            check=False,
-        )
-        if result.returncode == 0:
-            top = result.stdout.strip()
-            if top:
-                return Path(top).expanduser().resolve()
-    except (OSError, subprocess.TimeoutExpired):
-        pass
-    current = resolved
+def _git_dir_walk_root(start: Path) -> Path | None:
+    """Nearest ancestor holding ``.git`` (a directory, or a file for worktrees/submodules)."""
+    current = start
     for _ in range(64):
         if (current / ".git").exists():
             return current.resolve()
@@ -265,6 +223,55 @@ def _resolve_git_repo_root(path: Path) -> Path | None:
             break
         current = parent
     return None
+
+
+def _git_cli_toplevel(start: Path) -> Path | None:
+    """Ask git for the toplevel; None when git is missing, slow, fails or names no directory."""
+    try:
+        # git prints paths as UTF-8 on every OS; the locale default (cp1252 on Windows)
+        # would turn a non-ASCII root into a path that does not exist.
+        result = subprocess.run(
+            ["git", "-C", str(start), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            timeout=_GIT_TOPLEVEL_TIMEOUT_SECONDS,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    top = result.stdout.strip() if result.returncode == 0 else ""
+    if not top:
+        return None
+    try:
+        root = Path(top).expanduser().resolve()
+        return root if root.is_dir() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _git_toplevel(start: Path) -> Path | None:
+    """Git root for an existing directory: cheap ``.git`` walk first, git CLI as fallback."""
+    return _git_dir_walk_root(start) or _git_cli_toplevel(start)
+
+
+def resolve_git_toplevel(path: Path) -> Path | None:
+    """Return git repository root for *path*, or *path* when not inside a repo."""
+    resolved = _resolved_dir(path)
+    if resolved is None:
+        return None
+    root = _git_toplevel(resolved)
+    if root is not None:
+        return root
+    return resolved if resolved.is_dir() else None
+
+
+def _resolve_git_repo_root(path: Path) -> Path | None:
+    """Return git repository root for *path*, or None when not inside a repo."""
+    resolved = _resolved_dir(path)
+    if resolved is None:
+        return None
+    return _git_toplevel(resolved)
 
 
 def cyt_package_git_root() -> Path | None:

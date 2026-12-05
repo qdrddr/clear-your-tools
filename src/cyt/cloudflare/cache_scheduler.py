@@ -143,14 +143,20 @@ def _start_job(
     config: dict[str, Any],
     cache_key: _CloudflareCacheKey,
 ) -> None:
+    # Set before the thread starts so the next loop tick cannot start a duplicate job.
+    setattr(state, flag_name, True)
+
     def runner() -> None:
-        setattr(state, flag_name, True)
         try:
             target(config=config, cache_key=cache_key)
         finally:
             setattr(state, flag_name, False)
 
-    threading.Thread(target=runner, daemon=True).start()
+    try:
+        threading.Thread(target=runner, daemon=True).start()
+    except RuntimeError:
+        setattr(state, flag_name, False)
+        raise
 
 
 def _run_health_refresh(*, config: dict[str, Any], cache_key: _CloudflareCacheKey) -> None:
@@ -178,6 +184,13 @@ def _run_catalog_refresh(*, config: dict[str, Any], cache_key: _CloudflareCacheK
         logger.warning("cloudflare catalog refresh failed: %s", exc)
         return
     apply_fetched_catalog(cache_key, tools, config=config)
+    # The catalog fetch also recorded server health; do not treat that as a portal change.
+    fingerprint = server_fingerprint_for_slug(cache_key.slug)
+    with _scheduler_lock:
+        # Look up only: a scheduler stopped meanwhile must not be re-registered here.
+        state = _schedulers.get(cache_key)
+    if fingerprint and state is not None:
+        state.last_server_fingerprint = fingerprint
 
 
 def _run_disk_flush(*, config: dict[str, Any], cache_key: _CloudflareCacheKey) -> None:
@@ -187,6 +200,51 @@ def _run_disk_flush(*, config: dict[str, Any], cache_key: _CloudflareCacheKey) -
     if not tools:
         return
     _write_catalog_disk(cache_key, tools=tools, config=config)
+
+
+def _maybe_start_catalog_or_health(
+    state: _SchedulerState,
+    now: float,
+    *,
+    health_interval: float,
+    catalog_interval: float,
+    config: dict[str, Any],
+    cache_key: _CloudflareCacheKey,
+) -> None:
+    """Start at most one portal job: a catalog refresh, else a health-only refresh."""
+    if state.catalog_in_progress or state.health_in_progress:
+        return
+    catalog_due = state.force_catalog_refresh or (
+        now - state.last_catalog_refresh_start >= catalog_interval
+    )
+    if catalog_due:
+        state.last_catalog_refresh_start = now
+        # The catalog refresh records server health on the same MCP session, so the
+        # separate health refresh is skipped until a full interval has passed.
+        state.last_health_refresh_start = now
+        state.force_catalog_refresh = False
+        _start_job(
+            state,
+            "catalog_in_progress",
+            _run_catalog_refresh,
+            config=config,
+            cache_key=cache_key,
+        )
+        return
+    if now - state.last_health_refresh_start < health_interval:
+        return
+    state.last_health_refresh_start = now
+    _start_job(
+        state,
+        "health_in_progress",
+        _run_health_refresh,
+        config=config,
+        cache_key=cache_key,
+    )
+    fingerprint = server_fingerprint_for_slug(cache_key.slug)
+    if fingerprint and fingerprint != state.last_server_fingerprint:
+        state.last_server_fingerprint = fingerprint
+        state.force_catalog_refresh = True
 
 
 def _scheduler_loop(
@@ -204,37 +262,14 @@ def _scheduler_loop(
 
     while not state.stop_event.is_set():
         now = time.monotonic()
-
-        if (
-            not state.health_in_progress
-            and now - state.last_health_refresh_start >= health_interval
-        ):
-            state.last_health_refresh_start = now
-            _start_job(
-                state,
-                "health_in_progress",
-                _run_health_refresh,
-                config=config,
-                cache_key=cache_key,
-            )
-            fingerprint = server_fingerprint_for_slug(cache_key.slug)
-            if fingerprint and fingerprint != state.last_server_fingerprint:
-                state.last_server_fingerprint = fingerprint
-                state.force_catalog_refresh = True
-
-        catalog_due = state.force_catalog_refresh or (
-            now - state.last_catalog_refresh_start >= catalog_interval
+        _maybe_start_catalog_or_health(
+            state,
+            now,
+            health_interval=health_interval,
+            catalog_interval=catalog_interval,
+            config=config,
+            cache_key=cache_key,
         )
-        if catalog_due and not state.catalog_in_progress and not state.health_in_progress:
-            state.last_catalog_refresh_start = now
-            state.force_catalog_refresh = False
-            _start_job(
-                state,
-                "catalog_in_progress",
-                _run_catalog_refresh,
-                config=config,
-                cache_key=cache_key,
-            )
 
         if not state.disk_in_progress and now - state.last_disk_flush_start >= disk_interval:
             state.last_disk_flush_start = now

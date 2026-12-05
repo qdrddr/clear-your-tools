@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -230,6 +231,7 @@ def patch_daemon_catalog_status(
         raise OSError(f"unexpected urlopen in test: {url!r}")
 
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    monkeypatch.setattr("cyt_client.transport.loopback_urlopen", fake_urlopen)
     monkeypatch.setattr(
         "cyt.hook.daemon_client.resolve_hook_path",
         lambda suffix="": f"http://127.0.0.1:8836{suffix}",
@@ -276,11 +278,40 @@ def patch_resilience_mcp_server_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("cyt_mcp.config.load_known_mcp_server_keys", _load_known)
 
 
+_REGISTRY_BACKGROUND_THREADS = frozenset(
+    {"cyt-catalog-register-hydrate", "cyt-catalog-registry-snapshot"},
+)
+
+
+_CYT_MCP_SCHEDULER_THREAD_PREFIX = "cyt-mcp-cache-"
+
+
+def join_catalog_registry_threads(timeout: float = 5.0) -> None:
+    """Wait for catalog background threads started by earlier registrations.
+
+    Register hydration, snapshot writers and stopped cyt-mcp schedulers that are still
+    finishing a refresh write caches through whatever paths are patched when they run, so
+    a thread left over from a previous test can repopulate the next test's catalog.
+    """
+    current = threading.current_thread()
+    for thread in threading.enumerate():
+        if thread is current:
+            continue
+        if thread.name in _REGISTRY_BACKGROUND_THREADS or thread.name.startswith(
+            _CYT_MCP_SCHEDULER_THREAD_PREFIX,
+        ):
+            thread.join(timeout)
+
+
 def reset_catalog_state(*, purge_disk_snapshot: bool = True) -> None:
     from cyt.cyt_mcp.catalog import clear_cyt_mcp_catalog_cache
     from cyt.tools.master_catalog import clear_master_catalog_cache
 
+    join_catalog_registry_threads()
     clear_catalog_registry(purge_disk_snapshot=purge_disk_snapshot)
+    clear_cyt_mcp_catalog_cache()
+    # Stopping a scheduler waits only 2 s; let one still mid-refresh finish, then clear again.
+    join_catalog_registry_threads()
     clear_cyt_mcp_catalog_cache()
     clear_master_catalog_cache()
 

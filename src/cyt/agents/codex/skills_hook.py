@@ -5,7 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
-CODEX_SKILLS_DIR = Path("~/.codex/skills")
+from cyt_client.agent_home import relocate_agent_home_path
+
+_DEFAULT_CODEX_SKILLS_DIR = Path("~/.codex/skills")
+
+
+def codex_skills_dir() -> Path:
+    """Codex skills directory, under ``CODEX_HOME`` when that is set."""
+    return relocate_agent_home_path(_DEFAULT_CODEX_SKILLS_DIR) or _DEFAULT_CODEX_SKILLS_DIR
+
+
+def __getattr__(name: str) -> Path:
+    # ``CODEX_SKILLS_DIR`` is resolved on access so a later env change (or test) is honored.
+    if name == "CODEX_SKILLS_DIR":
+        return codex_skills_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _text_from_codex_content(content: object) -> str | None:

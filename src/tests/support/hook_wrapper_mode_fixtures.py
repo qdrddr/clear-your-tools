@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,6 +11,7 @@ from cyt.hook.cli_invocation import (
     hook_shell_wrapper_paths,
     install_hook_shell_wrappers,
 )
+from cyt.platform.compat import is_windows
 
 FIXTURES_DIR = Path(__file__).resolve().parents[1] / "fixtures" / "hook_wrapper_mode"
 SCENARIOS_PATH = FIXTURES_DIR / "scenarios.json"
@@ -35,7 +35,7 @@ def load_wrapper_mode_scenario(scenario_id: str) -> dict[str, Any]:
 
 
 def wrapper_script_names(mode: HookWrapperMode) -> tuple[str, str]:
-    if sys.platform == "win32":
+    if is_windows():
         if mode == "dev":
             return ("cyt-client-dev.cmd", "cyt-hook-daemon-start-dev.cmd")
         return ("cyt-client.cmd", "cyt-hook-daemon-start.cmd")

@@ -157,7 +157,7 @@ def test_mcpc_available_uses_which() -> None:
 
 
 def test_run_mcpc_missing_executable() -> None:
-    with patch("cyt.mcpc.cli.subprocess.run", side_effect=FileNotFoundError):
+    with patch("cyt.mcpc.cli.shutil.which", return_value=None):
         code, _stdout, stderr = run_mcpc("missing-mcpc", ["--json"])
     assert code == 127
     assert "not found" in stderr

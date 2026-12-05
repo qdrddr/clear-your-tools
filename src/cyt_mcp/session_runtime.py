@@ -8,7 +8,7 @@ import os
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import unquote, urlparse
 
 from fastmcp import FastMCP
@@ -20,6 +20,9 @@ from cyt_mcp.config import AggregatorConfig, load_aggregator_config
 from cyt_mcp.config_holder import ConfigHolder
 from cyt_mcp.runtime_cache import RuntimeToolCache
 from cyt_mcp.tool_identity import tool_name_allowed_for_servers
+
+if TYPE_CHECKING:
+    from cyt_mcp.tool_list_notify import ToolListChangedMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -55,17 +58,46 @@ def root_uri_to_path(uri: str) -> Path | None:
     return None
 
 
+# Canonical workspace per input path. Resolving one spawns ``git rev-parse``, which is slow
+# (worst on Windows), and every tools/list and tools/call asks several times.
+_canonical_cache: dict[str, Path] = {}
+_canonical_cache_lock = threading.Lock()
+
+
+def reset_canonical_workspace_cache() -> None:
+    with _canonical_cache_lock:
+        _canonical_cache.clear()
+
+
 def _canonical_workspace(path: Path) -> Path | None:
     from cyt.tiers.config import resolve_git_toplevel
 
+    cache_key = str(path)
+    with _canonical_cache_lock:
+        cached = _canonical_cache.get(cache_key)
+    if cached is not None:
+        return cached
     try:
         resolved = path.expanduser().resolve()
     except OSError:
         return None
     if not resolved.is_dir():
         return None
-    git_root = resolve_git_toplevel(resolved)
-    return git_root or resolved
+    canonical = resolve_git_toplevel(resolved) or resolved
+    with _canonical_cache_lock:
+        _canonical_cache[cache_key] = canonical
+        # The result is its own canonical form; callers pass it straight back in.
+        _canonical_cache.setdefault(str(canonical), canonical)
+    return canonical
+
+
+async def _canonical_workspace_async(path: Path) -> Path | None:
+    """Like :func:`_canonical_workspace`, with the first (git) resolution off the event loop."""
+    with _canonical_cache_lock:
+        cached = _canonical_cache.get(str(path))
+    if cached is not None:
+        return cached
+    return await asyncio.to_thread(_canonical_workspace, path)
 
 
 def _resolve_fallback_workspace(fallback: Path) -> Path | None:
@@ -88,7 +120,7 @@ async def resolve_session_workspace_root(
     _ = session
     env_ws = str(os.environ.get("CYT_WORKSPACE") or "").strip()
     if env_ws:
-        canonical = _canonical_workspace(Path(env_ws))
+        canonical = await _canonical_workspace_async(Path(env_ws))
         if canonical is not None:
             return canonical
     if fallback is not None:
@@ -121,9 +153,11 @@ class MultiWorkspaceCoordinator:
         self._session_bindings: dict[str, str] = {}
         self._mounted_servers: set[str] = set()
         self._background_tasks: set[asyncio.Task[None]] = set()
-        bootstrap_key = self._runtime_key(bootstrap.workspace_root)
-        if bootstrap_key is not None:
-            self._runtimes[bootstrap_key] = bootstrap
+        # Set by build_aggregator; workspace runtimes notify their sessions through it.
+        self.list_changed_middleware: ToolListChangedMiddleware | None = None
+        self._bootstrap_key = self._runtime_key(bootstrap.workspace_root)
+        if self._bootstrap_key is not None:
+            self._runtimes[self._bootstrap_key] = bootstrap
 
     @property
     def bootstrap(self) -> WorkspaceSessionRuntime:
@@ -150,11 +184,8 @@ class MultiWorkspaceCoordinator:
         return degraded
 
     def _bootstrap_covers(self, workspace_root: Path) -> bool:
-        bootstrap_key = self._runtime_key(self._bootstrap.workspace_root)
         session_key = self._runtime_key(workspace_root)
-        return (
-            bootstrap_key is not None and session_key is not None and bootstrap_key == session_key
-        )
+        return session_key is not None and self._bootstrap_key == session_key
 
     def runtime_for_session_key(self, session_key: str) -> WorkspaceSessionRuntime:
         ws_key = self._session_bindings.get(session_key)
@@ -177,7 +208,7 @@ class MultiWorkspaceCoordinator:
         workspace_root = await resolve_session_workspace_root(session, fallback=fallback)
         if workspace_root is None or self._bootstrap_covers(workspace_root):
             runtime = self._bootstrap
-            binding_key = self._runtime_key(runtime.workspace_root) or "bootstrap"
+            binding_key = self._bootstrap_key or "bootstrap"
             self._session_bindings[session_key] = binding_key
             return runtime
         runtime = await self.ensure_runtime(workspace_root)
@@ -185,31 +216,40 @@ class MultiWorkspaceCoordinator:
         self._session_bindings[session_key] = binding_key
         return runtime
 
-    def _create_workspace_runtime(
-        self,
-        workspace_root: Path,
-        key: str,
-    ) -> WorkspaceSessionRuntime:
+    def _load_workspace_runtime(self, workspace_root: Path) -> WorkspaceSessionRuntime:
+        """Read config and the disk catalog for a workspace (blocking file I/O)."""
         config = load_aggregator_config(
             agent=self._agent,
             aggregator_path=self._aggregator_path,
             workspace_folder=workspace_root,
         )
-        self.ensure_backends_mounted(config.mcp_servers)
         cache = RuntimeToolCache()
-        config_holder = ConfigHolder(config)
         hydrate_runtime_cache(cache, config)
-        runtime = WorkspaceSessionRuntime(
+        return WorkspaceSessionRuntime(
             workspace_root=workspace_root,
             config=config,
             cache=cache,
-            config_holder=config_holder,
+            config_holder=ConfigHolder(config),
         )
+
+    def _activate_workspace_runtime(
+        self,
+        runtime: WorkspaceSessionRuntime,
+        key: str,
+    ) -> WorkspaceSessionRuntime:
+        self.ensure_backends_mounted(runtime.config.mcp_servers)
         self._register_push_context(runtime)
         with self._lock:
             self._runtimes[key] = runtime
-        self._schedule_runtime_background_refresh(cache, config, key)
+        self._schedule_runtime_background_refresh(runtime.cache, runtime.config, key)
         return runtime
+
+    def _create_workspace_runtime(
+        self,
+        workspace_root: Path,
+        key: str,
+    ) -> WorkspaceSessionRuntime:
+        return self._activate_workspace_runtime(self._load_workspace_runtime(workspace_root), key)
 
     def _schedule_runtime_background_refresh(
         self,
@@ -225,8 +265,11 @@ class MultiWorkspaceCoordinator:
 
                 ctx_key = _instance_key(config)
                 ctx = _push_contexts.get(ctx_key)
-                if ctx is not None and ctx.list_changed_middleware is not None:
-                    await notify_all_sessions_list_changed(ctx.list_changed_middleware)
+                middleware = (
+                    ctx.list_changed_middleware if ctx is not None else None
+                ) or self.list_changed_middleware
+                if middleware is not None:
+                    await notify_all_sessions_list_changed(middleware, cache=cache)
             except Exception as exc:
                 logger.warning("cyt-mcp workspace runtime refresh failed: %s", exc)
 
@@ -250,7 +293,8 @@ class MultiWorkspaceCoordinator:
             existing = self._runtimes.get(key)
             if existing is not None:
                 return existing
-            return self._create_workspace_runtime(workspace_root, key)
+            runtime = await asyncio.to_thread(self._load_workspace_runtime, workspace_root)
+            return self._activate_workspace_runtime(runtime, key)
 
     def _register_push_context(self, runtime: WorkspaceSessionRuntime) -> None:
         from cyt_mcp.hook_daemon_push import (
@@ -268,7 +312,9 @@ class MultiWorkspaceCoordinator:
                 cache=runtime.cache,
                 server=self._server,
                 list_changed_middleware=(
-                    existing.list_changed_middleware if existing is not None else None
+                    existing.list_changed_middleware
+                    if existing is not None and existing.list_changed_middleware is not None
+                    else self.list_changed_middleware
                 ),
             ),
         )

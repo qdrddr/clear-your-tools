@@ -2,21 +2,23 @@
 
 set(CYT_RUST_TARGET "@CYT_RUST_TARGET@")
 set(CYT_LIB_PROFILE "@CYT_LIB_PROFILE@")
-set(CYT_TARGET_DIR "@CYT_TARGET_DIR@")
-set(CYT_INCLUDE_DIR "@CYT_INCLUDE_DIR@")
+# Resolved against the install prefix, wherever the package was installed or copied.
+set_and_check(CYT_INCLUDE_DIR "@PACKAGE_CYT_INSTALL_INCLUDE_DIR@")
+set(CYT_LIB_DIR "@PACKAGE_CYT_INSTALL_LIB_DIR@")
+set(CYT_RUNTIME_DIR "@PACKAGE_CYT_INSTALL_RUNTIME_DIR@")
+set(_cyt_has_shared "@CYT_BUILD_SHARED@")
+set(_cyt_has_static "@CYT_BUILD_STATIC@")
+set(_cyt_static_system_libs "@CYT_STATIC_SYSTEM_LIBS@")
 
-if(WIN32)
-    set(CYT_SHARED_LIB "${CYT_TARGET_DIR}/${CYT_RUST_TARGET}/${CYT_LIB_PROFILE}/cyt_indexer.dll")
-    set(CYT_IMPORT_LIB "${CYT_TARGET_DIR}/${CYT_RUST_TARGET}/${CYT_LIB_PROFILE}/cyt_indexer.dll.lib")
-else()
-    if(APPLE)
-        set(CYT_SHARED_LIB "${CYT_TARGET_DIR}/${CYT_RUST_TARGET}/${CYT_LIB_PROFILE}/libcyt_indexer.dylib")
+if(_cyt_has_shared AND NOT TARGET CYT::cyt_indexer)
+    if(WIN32)
+        set(CYT_SHARED_LIB "${CYT_RUNTIME_DIR}/cyt_indexer.dll")
+        set(CYT_IMPORT_LIB "${CYT_LIB_DIR}/cyt_indexer.dll.lib")
+    elseif(APPLE)
+        set(CYT_SHARED_LIB "${CYT_RUNTIME_DIR}/libcyt_indexer.dylib")
     else()
-        set(CYT_SHARED_LIB "${CYT_TARGET_DIR}/${CYT_RUST_TARGET}/${CYT_LIB_PROFILE}/libcyt_indexer.so")
+        set(CYT_SHARED_LIB "${CYT_RUNTIME_DIR}/libcyt_indexer.so")
     endif()
-endif()
-
-if(NOT TARGET CYT::cyt_indexer)
     add_library(CYT::cyt_indexer SHARED IMPORTED)
     set_target_properties(CYT::cyt_indexer PROPERTIES
         IMPORTED_LOCATION "${CYT_SHARED_LIB}"
@@ -27,6 +29,20 @@ if(NOT TARGET CYT::cyt_indexer)
             IMPORTED_IMPLIB "${CYT_IMPORT_LIB}"
         )
     endif()
+endif()
+
+if(_cyt_has_static AND NOT TARGET CYT::cyt_indexer_static)
+    if(WIN32)
+        set(CYT_STATIC_LIB "${CYT_LIB_DIR}/cyt_indexer.lib")
+    else()
+        set(CYT_STATIC_LIB "${CYT_LIB_DIR}/libcyt_indexer.a")
+    endif()
+    add_library(CYT::cyt_indexer_static STATIC IMPORTED)
+    set_target_properties(CYT::cyt_indexer_static PROPERTIES
+        IMPORTED_LOCATION "${CYT_STATIC_LIB}"
+        INTERFACE_INCLUDE_DIRECTORIES "${CYT_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES "${_cyt_static_system_libs}"
+    )
 endif()
 
 check_required_components(CYT)

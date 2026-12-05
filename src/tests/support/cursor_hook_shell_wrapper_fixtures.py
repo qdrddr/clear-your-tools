@@ -57,9 +57,10 @@ def legacy_fish_breaking_client_command(*, repo_root: Path | None = None) -> str
 def load_legacy_fish_breaking_hooks(*, repo_root: Path | None = None) -> dict[str, Any]:
     """Load the legacy hooks.json fixture with repo-specific uv commands."""
     root = repo_root or dev_repo_root()
+    # Escape for a JSON string: Windows paths contain backslashes.
     text = LEGACY_FISH_BREAKING_HOOKS.read_text(encoding="utf-8").replace(
         "__REPO_ROOT__",
-        str(root),
+        json.dumps(str(root))[1:-1],
     )
     loaded: Any = json.loads(text)
     assert isinstance(loaded, dict)

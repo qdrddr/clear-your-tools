@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from cyt.config import skills_enabled, skills_hook_agent_interceptor_min_items
 from cyt.injection.session_log_build import build_skill_log_entry, skill_match_is_content_complete
+from cyt.platform.atomic import atomic_write_text
 from cyt.pruners.remote import PrunerSettingsCache
 from cyt.skills.agents import resolve_skills_agent
 from cyt.skills.catalog import (
@@ -95,16 +94,7 @@ def _path_under_directories(path: Path, directories: list[Path]) -> bool:
 
 
 def _atomic_write(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(content)
-        tmp_path.replace(path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    atomic_write_text(path, content)
 
 
 def _select_rows_with_min_items(
@@ -170,9 +160,12 @@ def _prune_single_skill(
 
 
 def _skinny_path_for_payload(payload: dict[str, Any], content_hash: str) -> Path:
-    session_id = str(
-        payload.get("conversation_id") or payload.get("session_id") or "session",
-    ).strip()
+    from cyt_client.agent_interceptor import safe_skinny_session_dirname
+
+    # The id is payload-controlled: keep it to one directory name under .cyt/skinny.
+    session_id = safe_skinny_session_dirname(
+        payload.get("conversation_id") or payload.get("session_id"),
+    )
     hash_part = content_hash[:12]
     workspace_roots = payload.get("workspace_roots")
     if isinstance(workspace_roots, list) and workspace_roots:

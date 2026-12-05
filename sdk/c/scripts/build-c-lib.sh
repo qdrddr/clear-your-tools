@@ -142,6 +142,17 @@ package_artifacts() {
 		cp -f "$path" "${dest}/$(basename "$path")"
 	done < <(artifact_paths "$triplet" "$prof")
 
+	# MinGW import library for Go cgo (sdk/go/scripts/prepare-windows-cgo.sh);
+	# optional because cyt-native-ensure can also derive it from the DLL.
+	if [[ "$triplet" == *-pc-windows-msvc ]]; then
+		local mingw_lib dll
+		mingw_lib="$(cargo_target_dir)/${triplet}/${prof}/libcyt_indexer.a"
+		dll="$(cargo_target_dir)/${triplet}/${prof}/cyt_indexer.dll"
+		if [[ -f "$mingw_lib" && ! "$dll" -nt "$mingw_lib" ]]; then
+			cp -f "$mingw_lib" "${dest}/libcyt_indexer.a"
+		fi
+	fi
+
 	local header="${INCLUDE_DIR}/cyt_indexer.h"
 	[[ -f "$header" ]] || header="${CRATE_DIR}/cyt_indexer.h"
 	[[ -f "$header" ]] || die "header not found for packaging: $header"
@@ -157,11 +168,25 @@ sync_header() {
 	info "synced header -> ${INCLUDE_DIR}/cyt_indexer.h"
 }
 
+# Git Bash and MSYS2 put coreutils' /usr/bin/link.exe on PATH. Inside a Visual
+# Studio environment (VCINSTALLDIR set, e.g. CMake's Visual Studio generator)
+# rustc takes link.exe from PATH and runs that one; without VCINSTALLDIR it
+# locates the MSVC linker itself.
+hide_coreutils_link() {
+	[[ "$1" == *-pc-windows-msvc ]] || return 0
+	[[ -n "${VCINSTALLDIR:-}" ]] || return 0
+	if link --version 2>/dev/null | grep -qi coreutils; then
+		info "PATH link.exe is coreutils; letting rustc locate the MSVC linker"
+		unset VCINSTALLDIR
+	fi
+}
+
 build_one() {
 	local triplet="$1"
 	local prof="$2"
 
 	is_supported_target "$triplet" || die "unsupported target: $triplet (see --help)"
+	hide_coreutils_link "$triplet"
 
 	local release_flag=()
 	if [[ "$prof" == "release" ]]; then
@@ -174,6 +199,9 @@ build_one() {
 	info "cargo build -p cyt-indexer --no-default-features --features ffi --target ${triplet} (${prof})"
 	local saved_cargo_target_dir="${CARGO_TARGET_DIR:-}"
 	export CARGO_TARGET_DIR="${REPO_ROOT}/target"
+	# build.rs generates the header in OUT_DIR; make refreshing the checked-in copy
+	# that sync_header reads a hard requirement here.
+	export CYT_WRITE_HEADER="${CYT_WRITE_HEADER:-1}"
 	chunk_cargo_locked "${REPO_ROOT}" build -p cyt-indexer --no-default-features --features ffi \
 		--target "$triplet" "${release_flag[@]}" --locked
 

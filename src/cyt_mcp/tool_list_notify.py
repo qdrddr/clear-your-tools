@@ -12,6 +12,7 @@ import asyncio
 import logging
 from typing import Any
 
+import anyio
 from fastmcp import FastMCP
 from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
 from mcp.server.session import ServerSession
@@ -147,22 +148,33 @@ class ToolListChangedMiddleware(Middleware):
         except Exception as exc:
             logger.warning("cyt-mcp: background tools/list_changed failed: %s", exc)
 
-    async def notify_all_sessions(self) -> None:
-        """Notify every live MCP session that the tool list changed."""
-        if len(self._cache.snapshot()) == 0:
+    async def notify_all_sessions(self, *, cache: RuntimeToolCache | None = None) -> None:
+        """Notify every live MCP session that the tool list changed.
+
+        *cache* is the catalog that changed (a workspace runtime's, or the bootstrap one when
+        omitted); nothing is sent while it is still empty.
+        """
+        changed = cache if cache is not None else self._cache
+        if len(changed.snapshot()) == 0:
             return
-        sessions = list(self._sessions.values())
-        for session in sessions:
+        for session_key, session in list(self._sessions.items()):
             try:
                 await session.send_tool_list_changed()
                 logger.info("cyt-mcp: sent notifications/tools/list_changed (permissions reload)")
+            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                # The client went away (HTTP reconnect): forget it instead of retrying forever.
+                self._sessions.pop(session_key, None)
             except Exception as exc:
                 logger.warning("cyt-mcp: failed to send tools/list_changed: %s", exc)
 
 
-async def notify_all_sessions_list_changed(middleware: ToolListChangedMiddleware) -> None:
+async def notify_all_sessions_list_changed(
+    middleware: ToolListChangedMiddleware,
+    *,
+    cache: RuntimeToolCache | None = None,
+) -> None:
     """Notify every live MCP session that the tool list changed."""
-    await middleware.notify_all_sessions()
+    await middleware.notify_all_sessions(cache=cache)
 
 
 def register_tool_list_changed_middleware(

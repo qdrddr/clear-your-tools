@@ -44,18 +44,29 @@
     "test:unit": "bash scripts/run-node-tests.sh unit"
   },
   "devDependencies": {
-    "@napi-rs/cli": "3.7.0",
-    "@types/node": "26.1.2",
-    "typescript": "5.9.3"
+    "@napi-rs/cli": "3.7.4",
+    "@types/node": "26.6.11",
+    "typescript": "7.0.2"
   },
   "engines": {
     "node": ">=20"
   },
+  "os": [
+    "darwin",
+    "linux",
+    "win32"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
   "napi": {
     "binaryName": "cyt-indexer-sdk",
     "targets": [
       "x86_64-unknown-linux-gnu",
       "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-musl",
+      "aarch64-unknown-linux-musl",
       "x86_64-pc-windows-msvc",
       "aarch64-pc-windows-msvc",
       "x86_64-apple-darwin",

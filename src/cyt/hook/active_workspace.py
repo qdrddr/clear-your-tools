@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from cyt.platform.atomic import atomic_write_text
+
 _ACTIVE_WORKSPACE_DIR = Path("~/.config/cyt/cache/active-workspaces").expanduser()
 _ACTIVE_WORKSPACE_FILE = _ACTIVE_WORKSPACE_DIR / "by-agent.json"
 _lock = threading.RLock()
@@ -47,11 +49,12 @@ def _load_payload() -> dict[str, dict[str, int]]:
 
 
 def _write_payload(payload: dict[str, dict[str, int]]) -> None:
-    target = _ACTIVE_WORKSPACE_FILE
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.parent / f"{target.name}.{time.time_ns()}.tmp"
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(target)
+    # Unique temp file + replace with retry: on Windows the rename fails with WinError 5/32
+    # while a concurrent reader briefly holds by-agent.json open.
+    atomic_write_text(
+        _ACTIVE_WORKSPACE_FILE,
+        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+    )
 
 
 def touch_active_workspace(

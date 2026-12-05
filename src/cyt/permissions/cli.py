@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -237,7 +238,14 @@ def _notify_after_permissions_write(args: argparse.Namespace) -> None:
 
 
 def _print_json(payload: object) -> None:
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    text = json.dumps(payload, ensure_ascii=False, indent=2)
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        text.encode(encoding)
+    except (UnicodeEncodeError, LookupError):
+        # A cp1252 pipe on Windows cannot carry every character; escaped JSON is equivalent.
+        text = json.dumps(payload, ensure_ascii=True, indent=2)
+    print(text)
 
 
 def _print_sections(
@@ -362,27 +370,205 @@ def run_permissions_export(args: argparse.Namespace) -> None:
     if args.format != "claude":
         raise SystemExit(f"Unsupported export format: {args.format}")
     agent = _policy_agent(args)
-    effective = effective_permissions(agent=agent, workspace_root=_workspace_root(args))
-    compiled = compile_claude_permissions(effective)
+    workspace_root = _workspace_root(args)
+    effective = effective_permissions(agent=agent, workspace_root=workspace_root)
+    server_keys, catalog_tools = _export_server_context(effective, agent, workspace_root)
+    compiled = compile_claude_permissions(
+        effective,
+        server_keys=server_keys,
+        catalog_tools=catalog_tools,
+    )
     if args.output is None:
         _print_json({"permissions": compiled})
         return
     output_path = args.output.expanduser()
-    existing: dict[str, Any] = {}
-    if output_path.is_file():
-        try:
-            parsed = json.loads(output_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            parsed = {}
-        if isinstance(parsed, dict):
-            existing = parsed
-    existing["permissions"] = compiled
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
+    existing = _load_claude_settings_for_export(output_path)
+    state = _load_claude_export_state()
+    state_key = _claude_export_state_key(output_path)
+    previous = state.get(state_key)
+    merged, managed = _merge_claude_permissions(
+        existing.get("permissions"),
+        compiled,
+        output_path=output_path,
+        previously_managed=previous if isinstance(previous, dict) else None,
     )
+    existing["permissions"] = merged
+    from cyt.platform.atomic import atomic_write_text
+
+    atomic_write_text(
+        _export_write_target(output_path),
+        json.dumps(existing, ensure_ascii=False, indent=2) + "\n",
+    )
+    state[state_key] = managed
+    _save_claude_export_state(state)
     print(f"Wrote Claude permissions to {output_path}")
+
+
+def _export_write_target(output_path: Path) -> Path:
+    """Follow a symlinked settings file (dotfile managers) so the atomic replace keeps the link."""
+    if not output_path.is_symlink():
+        return output_path
+    try:
+        return output_path.resolve()
+    except OSError:
+        return output_path
+
+
+def _export_server_context(
+    effective: EffectivePermissions,
+    agent: str,
+    workspace_root: Path | None,
+) -> tuple[list[str] | None, list[dict[str, Any]] | None]:
+    """Configured server keys, plus the live catalog only when a gateway glob would clash."""
+    from cyt.permissions.compile_claude import gateway_glob_collisions
+    from cyt.permissions.inventory.mcp import fetch_catalog_tools_sync, load_mcp_server_names
+
+    resolved = resolve_inventory_agent(agent)
+    try:
+        server_keys = load_mcp_server_names(agent=resolved, workspace_root=workspace_root)
+    except (OSError, ValueError):
+        return None, None
+    collisions = gateway_glob_collisions(effective.mcp.deny, server_keys)
+    if not collisions:
+        return server_keys, None
+    catalog_tools = fetch_catalog_tools_sync(
+        agent=resolved,
+        workspace_root=workspace_root,
+        for_permissions_inventory=True,
+    )
+    from cyt.permissions.compile_claude import catalog_tools_for_server
+
+    # A backend that failed to start is missing from an otherwise non-empty catalog.
+    uncovered = [
+        server
+        for server in collisions
+        if not catalog_tools_for_server(server, server_keys, catalog_tools)
+    ]
+    if uncovered:
+        print(
+            "Warning: no MCP tool catalog available; skipped gateway deny rules for "
+            f"{', '.join(uncovered)} (a '<server>_*' glob would also match another "
+            "configured server). The cyt-mcp gateway still blocks those tools.",
+            file=sys.stderr,
+        )
+    return server_keys, catalog_tools
+
+
+_CLAUDE_EXPORT_STATE_FILENAME = "claude-permissions-export.json"
+
+
+def _claude_export_state_path() -> Path:
+    """Sidecar next to the user CYT config that records the rules each export added."""
+    from cyt.config import resolve_setup_config_path
+
+    return resolve_setup_config_path().parent / _CLAUDE_EXPORT_STATE_FILENAME
+
+
+def _claude_export_state_key(output_path: Path) -> str:
+    try:
+        resolved = output_path.resolve()
+    except OSError:
+        resolved = output_path.absolute()
+    # normcase folds case and separators on Windows, where paths are case-insensitive.
+    return os.path.normcase(str(resolved))
+
+
+def _load_claude_export_state() -> dict[str, Any]:
+    path = _claude_export_state_path()
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        print(
+            f"Warning: ignoring unreadable export state {path} ({exc}); rules from earlier "
+            "exports will not be removed this time.",
+            file=sys.stderr,
+        )
+        return {}
+    outputs = parsed.get("outputs") if isinstance(parsed, dict) else None
+    return dict(outputs) if isinstance(outputs, dict) else {}
+
+
+def _save_claude_export_state(outputs: dict[str, Any]) -> None:
+    from cyt.platform.atomic import atomic_write_text
+
+    path = _claude_export_state_path()
+    payload = {"version": 1, "outputs": outputs}
+    try:
+        atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    except OSError as exc:
+        print(
+            f"Warning: could not record exported rules in {path} ({exc}); a later export "
+            "will not be able to remove them.",
+            file=sys.stderr,
+        )
+
+
+def _load_claude_settings_for_export(output_path: Path) -> dict[str, Any]:
+    """Read the settings file to merge into; refuse to overwrite one that cannot be read."""
+    if not output_path.exists():
+        return {}
+    try:
+        # utf-8-sig: Windows editors may save settings.json with a BOM.
+        parsed = json.loads(output_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            f"Refusing to overwrite {output_path}: cannot read it as JSON ({exc}). "
+            "Fix or remove the file, then run the export again.",
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise SystemExit(
+            f"Refusing to overwrite {output_path}: expected a JSON object at the top level.",
+        )
+    return parsed
+
+
+def _merge_claude_permissions(
+    current: object,
+    compiled: dict[str, list[str]],
+    *,
+    output_path: Path,
+    previously_managed: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, list[str]]]:
+    """Merge compiled deny/allow rules into the user's block; keep their rules and other keys.
+
+    Rules an earlier export added (*previously_managed*) that CYT no longer compiles are
+    removed. A rule counts as CYT-managed only if CYT added it: one the user already had
+    is never recorded, so it is never removed. Returns the block and the managed rules.
+    """
+    if current is None:
+        merged: dict[str, Any] = {}
+    elif isinstance(current, dict):
+        merged = dict(current)
+    else:
+        raise SystemExit(
+            f"Refusing to overwrite {output_path}: 'permissions' is not a JSON object.",
+        )
+    managed: dict[str, list[str]] = {}
+    for key, entries in compiled.items():
+        existing_entries = merged.get(key)
+        if existing_entries is None:
+            existing_list: list[Any] = []
+        elif isinstance(existing_entries, list):
+            existing_list = list(existing_entries)
+        else:
+            raise SystemExit(
+                f"Refusing to overwrite {output_path}: 'permissions.{key}' is not a list.",
+            )
+        previous = _managed_entries(previously_managed, key)
+        combined = [e for e in existing_list if e in entries or e not in previous]
+        combined.extend(entry for entry in entries if entry not in combined)
+        merged[key] = combined
+        managed[key] = [e for e in entries if e in previous or e not in existing_list]
+    return merged, managed
+
+
+def _managed_entries(previously_managed: dict[str, Any] | None, key: str) -> set[str]:
+    raw = (previously_managed or {}).get(key)
+    if not isinstance(raw, list):
+        return set()
+    return {entry for entry in raw if isinstance(entry, str)}
 
 
 def _load_yaml_dict(path: Path) -> dict[str, Any]:

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 USER_CONFIG_PATH = Path("~/.config/cyt/config.yaml")
 CWD_CONFIG_NAME = "config.yaml"
+CWD_CONFIG_OPT_IN_VAR = "CYT_LOAD_CWD_CONFIG"
 _DEFAULT_CURSOR_RULE_FILE_ENABLED = True
 
 
@@ -58,11 +60,24 @@ def _nested_bool_from_yaml_paths(text: str, paths: tuple[tuple[str, ...], ...]) 
     return None
 
 
+def _cwd_config_enabled() -> bool:
+    """Same opt-in as ``cyt.config.cwd_config_enabled`` (``CYT_LOAD_CWD_CONFIG=1``)."""
+    raw = os.environ.get(CWD_CONFIG_OPT_IN_VAR, "")
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def resolve_config_path() -> Path:
-    """Match ``cyt.config.resolve_config_path`` file selection (no explicit path)."""
-    cwd_config = Path.cwd() / CWD_CONFIG_NAME
-    if cwd_config.exists():
-        return cwd_config
+    """Return the config file cyt-client reads (no explicit path).
+
+    Same selection as ``cyt.config.resolve_config_path`` without ``--config``:
+    ``./config.yaml`` only when ``CYT_LOAD_CWD_CONFIG=1`` is set (a file in the
+    working directory may belong to an unrelated or untrusted project), otherwise
+    ``~/.config/cyt/config.yaml``.
+    """
+    if _cwd_config_enabled():
+        cwd_config = Path.cwd() / CWD_CONFIG_NAME
+        if cwd_config.is_file():
+            return cwd_config
     return USER_CONFIG_PATH.expanduser()
 
 

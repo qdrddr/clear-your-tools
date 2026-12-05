@@ -1,5 +1,12 @@
 #!/usr/bin/env bash
 # Run cyt with consumer workspace env. Shipped with clear-your-tools (installed or dev).
+#
+# How cyt is started, first match wins (uv.ps1 uses the same order):
+#   1. this script sits inside a clear-your-tools checkout  -> uv run in that checkout
+#   2. cyt-invocation.json next to it says mode=dev         -> uv run in its repo_root
+#   3. CYT_DEV_REPO names a checkout                        -> uv run in that checkout
+#   4. otherwise                                            -> uv tool run (package and
+#      executable come from cyt-invocation.json when it exists)
 set -euo pipefail
 
 git_workspace_root() {
@@ -43,17 +50,42 @@ read_cyt_invocation_sidecar() {
 	printf '%s\n' "${sidecar}"
 }
 
+# Python used to read cyt-invocation.json. Stock macOS and Debian/Ubuntu have python3 but no
+# `python`, and on Windows both names can be the Microsoft Store stub (under WindowsApps),
+# which only prints an install hint. uv is required anyway, so it is the fallback.
+CYT_PYTHON=()
+find_cyt_python() {
+	local name resolved
+	for name in python3 python; do
+		resolved="$(command -v "${name}" 2>/dev/null || true)"
+		if [[ -z "${resolved}" || "${resolved}" == */WindowsApps/* ]]; then
+			continue
+		fi
+		CYT_PYTHON=("${resolved}")
+		return 0
+	done
+	CYT_PYTHON=(uv run --no-project --quiet python)
+}
+
 load_cyt_sidecar_field() {
 	local sidecar="$1"
 	local field="$2"
 	local default="${3:-}"
-	python -c 'import json, sys; data=json.load(open(sys.argv[1], encoding="utf-8")); print(data.get(sys.argv[2], sys.argv[3]))' \
+	if [[ ${#CYT_PYTHON[@]} -eq 0 ]]; then
+		find_cyt_python
+	fi
+	# No trailing newline: Python on Windows would write CRLF and leave a stray CR in the value.
+	"${CYT_PYTHON[@]}" -c 'import json, sys; data=json.load(open(sys.argv[1], encoding="utf-8")); sys.stdout.write(str(data.get(sys.argv[2], sys.argv[3])))' \
 		"${sidecar}" "${field}" "${default}"
 }
 
 resolve_absolute_path() {
 	local path="$1"
-	python -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "${path}"
+	if [[ -d "${path}" ]]; then
+		(cd "${path}" && pwd -P)
+	else
+		printf '%s\n' "${path}"
+	fi
 }
 
 invoke_dev_repo() {
@@ -77,7 +109,9 @@ invoke_cyt_via_uv() {
 		exit 1
 	fi
 
-	local script_dir repo sidecar_path mode repo_root package executable
+	local script_dir repo sidecar_path mode repo_root
+	local package="clear-your-tools"
+	local executable="cyt"
 	script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 	if script_is_packaged_cyt_hook "${script_dir}" && repo="$(find_cyt_dev_repo "${script_dir}")"; then
@@ -92,7 +126,6 @@ invoke_cyt_via_uv() {
 		if [[ "${mode}" == "dev" && -n "${repo_root}" && -d "${repo_root}" ]]; then
 			invoke_dev_repo "${repo_root}" "${args[@]}"
 		fi
-		exec uv tool run --from "${package}" "${executable}" "${args[@]}"
 	fi
 
 	if [[ -n "${CYT_DEV_REPO:-}" ]]; then
@@ -103,7 +136,7 @@ invoke_cyt_via_uv() {
 		exit 1
 	fi
 
-	exec uv tool run --from clear-your-tools cyt "${args[@]}"
+	exec uv tool run --from "${package}" "${executable}" "${args[@]}"
 }
 
 shell_workspace="$(git_workspace_root "$(pwd)" || true)"

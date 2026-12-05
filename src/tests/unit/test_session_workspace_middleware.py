@@ -20,7 +20,6 @@ from mcp.types import (
     Resource,
     ResourceTemplate,
 )
-from pydantic.networks import AnyUrl
 
 from cyt_mcp.config import CatalogScope, sample_aggregator_config
 from cyt_mcp.config_holder import ConfigHolder
@@ -238,7 +237,7 @@ def test_on_list_prompts_proxies_to_backends(tmp_path: Path) -> None:
 
 def test_on_list_resources_proxies_to_backends(tmp_path: Path) -> None:
     middleware, coordinator = _middleware_for_scope(tmp_path, catalog_scope="user")
-    backend_resource = Resource(uri=AnyUrl("gitnexus://repo/demo"), name="demo")
+    backend_resource = Resource(uri="gitnexus://repo/demo", name="demo")
     call_next = AsyncMock(return_value=[backend_resource])
     context = MagicMock()
     context.method = "resources/list"
@@ -255,7 +254,7 @@ def test_on_list_resources_proxies_to_backends(tmp_path: Path) -> None:
 def test_on_list_resource_templates_proxies_to_backends(tmp_path: Path) -> None:
     middleware, coordinator = _middleware_for_scope(tmp_path, catalog_scope="user")
     backend_template = ResourceTemplate(
-        uriTemplate="gitnexus://repo/{name}",
+        uri_template="gitnexus://repo/{name}",
         name="repo-template",
     )
     call_next = AsyncMock(return_value=[backend_template])
@@ -313,7 +312,7 @@ def test_on_read_resource_proxies_to_backends(tmp_path: Path) -> None:
     call_next = AsyncMock(return_value=backend_result)
     context = MagicMock()
     context.method = "resources/read"
-    context.message = ReadResourceRequestParams(uri=AnyUrl("gitnexus://gitnexus/repo/demo"))
+    context.message = ReadResourceRequestParams(uri="gitnexus://gitnexus/repo/demo")
     context.fastmcp_context = None
 
     with patch.object(coordinator, "ensure_backends_mounted"):

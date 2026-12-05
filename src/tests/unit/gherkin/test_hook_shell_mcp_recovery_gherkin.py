@@ -13,6 +13,7 @@ from cyt.hook.cli_invocation import HookCliInvocation, repo_root_from_proxy_cli_
 from cyt.hook.install_scope import CytInstallScope
 from cyt.migrations.workspace_paths import ensure_canonical_workspace_mcp_config
 from cyt.tools import cyt_mcp_setup
+from cyt_client.mcp_entry import DEFAULT_WORKSPACE_HTTP_PORT
 from tests.support.hook_shell_mcp_recovery_fixtures import (
     assert_valid_mcp_config_yaml,
     write_corrupt_workspace_mcp_config,
@@ -128,7 +129,7 @@ def when_rewrite_workspace_mcp_aggregator(gherkin_context: GherkinContext) -> No
         "cursor",
         backends_path=defs_path,
         workspace_scoped=True,
-        http_port=cyt_mcp_setup.DEFAULT_WORKSPACE_HTTP_PORT,
+        http_port=DEFAULT_WORKSPACE_HTTP_PORT,
     )
 
 

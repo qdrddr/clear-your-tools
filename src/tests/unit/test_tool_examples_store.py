@@ -27,6 +27,10 @@ def test_purge_ephemeral_tool_example_projects(tmp_path: Path) -> None:
     store = ToolExamplesStore(str(db))
     try:
         store.get_or_create_project(real_root)
+        # The store keeps the normalized root (a drive-qualified path on Windows).
+        (stored_real_root,) = store._conn.execute(
+            "SELECT root_path FROM tool_example_project",
+        ).fetchone()
         store._conn.execute(
             "INSERT INTO tool_example_project(root_path, created_ms, last_seen_ms) "
             "VALUES (?, 1, 1)",
@@ -41,7 +45,7 @@ def test_purge_ephemeral_tool_example_projects(tmp_path: Path) -> None:
         removed = reopened.purge_ephemeral_projects()
         assert removed == 1
         rows = reopened._conn.execute("SELECT root_path FROM tool_example_project").fetchall()
-        assert [str(row[0]) for row in rows] == [real_root]
+        assert [str(row[0]) for row in rows] == [str(stored_real_root)]
     finally:
         reopened.close()
 

@@ -8,9 +8,19 @@ import shlex
 from dataclasses import dataclass
 from typing import Any, cast
 
+# ``mcpc``, ``mcpc.cmd``, ``mcpc.ps1`` or ``mcpc.exe``, optionally the end of a quoted
+# path (``& "C:\...\mcpc.cmd"``). PowerShell needs ``'@session'`` quoted (a bare
+# ``@name`` is splatting), so quotes around the session and tool name are accepted.
+_MCPC_EXE = r"""mcpc(?:\.(?:cmd|ps1|exe))?["']?"""
+
 _MCPC_TOOLS_CALL_RE = re.compile(
-    r"mcpc\s+(@[\w.-]+)\s+tools-call\s+([^\s|;&]+)",
+    _MCPC_EXE + r"""\s+["']?(@[\w.-]+)["']?\s+tools-call\s+["']?([^\s|;&"']+)["']?""",
     re.IGNORECASE,
+)
+
+_ECHO_PIPE_RE = re.compile(
+    r"echo\s+(.+?)\s*\|\s*(?:&\s*)?[^|]*?" + _MCPC_EXE + r"\s+",
+    re.IGNORECASE | re.DOTALL,
 )
 
 
@@ -43,7 +53,7 @@ def parse_mcpc_shell_command(command: str) -> McpcShellCall | None:
 
 
 def _extract_json_payload(command: str) -> dict[str, Any] | None:
-    echo_match = re.search(r"echo\s+(.+?)\s*\|\s*mcpc\s+", command, re.IGNORECASE | re.DOTALL)
+    echo_match = _ECHO_PIPE_RE.search(command)
     if echo_match:
         raw = echo_match.group(1).strip()
         parsed = _parse_shell_json_literal(raw)
@@ -62,19 +72,23 @@ def _extract_json_payload(command: str) -> dict[str, Any] | None:
 
 
 def _parse_shell_json_literal(raw: str) -> object | None:
-    stripped = raw.strip()
-    if not stripped:
+    original = raw.strip()
+    if not original:
         return None
+    stripped = original
     # unwrap single quotes from echo '...'
     if len(stripped) >= 2 and stripped[0] == stripped[-1] and stripped[0] in ("'", '"'):
         stripped = stripped[1:-1]
     try:
         return cast(object, json.loads(stripped))
     except json.JSONDecodeError:
+        pass
+    # POSIX quoting such as '{"q":"O'\''Brien"}' only parses as a whole shell word.
+    for text in (original, stripped):
         try:
-            tokens = shlex.split(stripped)
+            tokens = shlex.split(text)
             if tokens:
                 return cast(object, json.loads(tokens[0]))
         except (json.JSONDecodeError, ValueError):
-            return None
+            continue
     return None

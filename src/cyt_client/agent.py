@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 from typing import Any
 
 CODEX_HOME_ENV = "CODEX_HOME"
@@ -18,6 +19,14 @@ _CURSOR_BEFORE_SUBMIT_EVENT = "beforeSubmitPrompt"
 
 def _non_empty_env(name: str) -> bool:
     return bool(os.environ.get(name, "").strip())
+
+
+def codex_home() -> Path:
+    """Codex config directory: ``$CODEX_HOME`` when set, else ``~/.codex``."""
+    raw = os.environ.get(CODEX_HOME_ENV, "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".codex"
 
 
 def _payload_layers(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -60,6 +69,14 @@ def _transcript_path_from_data(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _under_relocated_codex_home(normalized_path: str) -> bool:
+    """True when *normalized_path* is inside a ``CODEX_HOME`` that is not named ``.codex``."""
+    if not _non_empty_env(CODEX_HOME_ENV):
+        return False
+    home = str(codex_home()).replace("\\", "/").lower().rstrip("/")
+    return bool(home) and (normalized_path == home or normalized_path.startswith(f"{home}/"))
+
+
 def _agent_from_transcript_path(path: str) -> str | None:
     normalized = path.replace("\\", "/").lower()
     if "/.codex/" in normalized or normalized.endswith("/.codex"):
@@ -68,6 +85,10 @@ def _agent_from_transcript_path(path: str) -> str | None:
         return "claude"
     if "/.cursor/projects/" in normalized:
         return "cursor"
+    # Checked after the named agent dirs so a broad CODEX_HOME (e.g. the home directory)
+    # cannot claim Claude or Cursor transcripts.
+    if _under_relocated_codex_home(normalized):
+        return "codex"
     return None
 
 
@@ -82,9 +103,11 @@ def looks_like_cursor_payload(data: dict[str, Any]) -> bool:
 
 
 def infer_harness_agent(data: dict[str, Any]) -> str | None:
-    """Infer agent harness from env and payload signals."""
-    if _non_empty_env(CODEX_HOME_ENV):
-        return "codex"
+    """Infer agent harness from env and payload signals.
+
+    ``CODEX_HOME`` is checked last: users who relocate Codex export it globally, so Claude
+    Code and Cursor hook processes inherit it too. It only decides when nothing else does.
+    """
     if looks_like_cursor_payload(data):
         return "cursor"
     if _non_empty_env(CLAUDE_PROJECT_DIR_ENV):
@@ -99,4 +122,6 @@ def infer_harness_agent(data: dict[str, Any]) -> str | None:
     launch_agent = os.environ.get(CYT_LAUNCH_AGENT_ENV, "").strip().lower()
     if launch_agent in _KNOWN_AGENTS:
         return launch_agent
+    if _non_empty_env(CODEX_HOME_ENV):
+        return "codex"
     return None

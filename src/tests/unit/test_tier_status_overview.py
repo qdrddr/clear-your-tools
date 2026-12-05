@@ -33,6 +33,12 @@ from cyt.tiers.store import TierStore
 from tests.unit.test_tier_cli import _patch_load_config_from_yaml
 
 
+@pytest.fixture(autouse=True)
+def _load_cwd_config(monkeypatch: MonkeyPatch) -> None:
+    # These tests chdir into tmp_path and rely on its ./config.yaml (opt-in since F24).
+    monkeypatch.setenv("CYT_LOAD_CWD_CONFIG", "1")
+
+
 def _mock_catalog(
     monkeypatch: MonkeyPatch,
     tools: list[dict[str, Any]],
@@ -553,7 +559,7 @@ def test_format_overview_text_includes_epoch_timing() -> None:
     assert "session_id" not in text
 
 
-def test_build_status_overview_includes_epoch_timing_fields() -> None:
+def test_build_status_overview_includes_epoch_timing_fields(tmp_path: Path) -> None:
     overview = build_status_overview(
         {
             "epoch_id": 1,
@@ -564,7 +570,7 @@ def test_build_status_overview_includes_epoch_timing_fields() -> None:
             "skills": {"mode": "shadow"},
         },
         config={},
-        workspace_root=Path("/tmp"),
+        workspace_root=tmp_path,
         agent="cursor",
     )
     epoch = overview.get("epoch")

@@ -209,7 +209,7 @@ def test_attach_skill_directories_reports_absolute_paths(monkeypatch: pytest.Mon
         assert isinstance(directories, list)
         assert directories
         assert all(Path(path).is_absolute() for path in directories)
-        assert any(".cursor/skills" in path for path in directories)
+        assert any(".cursor/skills" in path.replace("\\", "/") for path in directories)
 
 
 def test_attach_client_skills_sets_payload_field(monkeypatch: pytest.MonkeyPatch) -> None:

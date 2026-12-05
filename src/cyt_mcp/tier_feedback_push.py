@@ -48,7 +48,7 @@ def _post_json(url: str, payload: dict[str, Any]) -> bool:
     )
     try:
         with urlopen(request, timeout=PUSH_TIMEOUT_SECONDS) as response:
-            code = response.getcode()
+            code = response.status
             return isinstance(code, int) and 200 <= code < 300
     except (HTTPError, URLError, OSError, TimeoutError, ValueError) as exc:
         logger.debug("cyt-mcp tier feedback push failed: %s", exc)

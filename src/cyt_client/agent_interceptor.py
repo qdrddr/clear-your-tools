@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -139,7 +140,13 @@ def session_skill_key_for_read_path(read_path: str | Path, index: SessionLogInde
 
 
 def content_sha256_for_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    """SHA-256 of the skill file with newlines normalized to LF.
+
+    Must match ``cyt.skills.catalog.skill_content_sha256`` so CRLF checkouts on Windows hash
+    the same as the server-side catalog entry.
+    """
+    raw = path.read_bytes()
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
 
 
 def format_search_query(user_query: str, assistant_message: str | None = None) -> str:
@@ -496,39 +503,42 @@ def parse_agent_interceptor_response(body: bytes) -> dict[str, Any] | None:
 
 
 def format_pre_tool_allow() -> str:
-    return json.dumps({"permission": "allow"})
+    return _format_pre_tool_allow_output("cursor")
 
 
 def format_pre_tool_allow_updated_input(updated_input: dict[str, Any]) -> str:
-    return json.dumps({"permission": "allow", "updated_input": updated_input})
+    return _format_pre_tool_allow_output("cursor", updated_input)
 
 
 def format_pre_tool_deny(user_message: str) -> str:
-    return json.dumps({"permission": "deny", "user_message": user_message})
+    return _format_pre_tool_deny_output("cursor", user_message)
 
 
 def format_claude_pre_tool_allow_updated_input(updated_input: dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            "hookSpecificOutput": {
-                "permissionDecision": "allow",
-                "updatedInput": updated_input,
-            },
-        },
-    )
+    return _format_pre_tool_allow_output("claude", updated_input)
 
 
 def format_codex_pre_tool_allow_updated_input(updated_input: dict[str, Any]) -> str:
-    return json.dumps(
-        {
-            "permissionDecision": "allow",
-            "updatedInput": updated_input,
-        },
-    )
+    return _format_pre_tool_allow_output("codex", updated_input)
 
 
 def format_codex_pre_tool_allow() -> str:
-    return json.dumps({"permissionDecision": "allow"})
+    return _format_pre_tool_allow_output("codex")
+
+
+def _format_pre_tool_allow_output(
+    agent: str,
+    updated_input: dict[str, Any] | None = None,
+) -> str:
+    from cyt_client.tool_gate import format_pre_tool_allow_output
+
+    return format_pre_tool_allow_output(agent, updated_input)
+
+
+def _format_pre_tool_deny_output(agent: str, reason: str) -> str:
+    from cyt_client.tool_gate import format_pre_tool_deny_output
+
+    return format_pre_tool_deny_output(agent, reason)
 
 
 def format_pre_tool_response(
@@ -538,19 +548,42 @@ def format_pre_tool_response(
     updated_input: dict[str, Any] | None = None,
     user_message: str | None = None,
 ) -> str:
+    """Return preToolUse stdout in the schema of *agent*.
+
+    May be the empty string: Claude Code and Codex get no output when there is nothing to
+    deny or rewrite (see ``tool_gate.format_pre_tool_allow_output``).
+    """
     if permission == "deny":
-        return format_pre_tool_deny(user_message or "Read denied by CYT agent interceptor")
-    if updated_input:
-        if agent == "claude":
-            return format_claude_pre_tool_allow_updated_input(updated_input)
-        if agent == "codex":
-            return format_codex_pre_tool_allow_updated_input(updated_input)
-        return format_pre_tool_allow_updated_input(updated_input)
-    if agent == "claude":
-        return json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}})
-    if agent == "codex":
-        return format_codex_pre_tool_allow()
-    return format_pre_tool_allow()
+        return _format_pre_tool_deny_output(
+            agent,
+            user_message or "Read denied by CYT agent interceptor",
+        )
+    return _format_pre_tool_allow_output(agent, updated_input)
+
+
+_SESSION_DIR_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SESSION_DIR_MAX_LENGTH = 128
+_WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)},
+)
+
+
+def safe_skinny_session_dirname(session_id: object) -> str:
+    """Reduce a hook-supplied session id to one portable directory name.
+
+    The id comes straight from the hook payload. Path separators, ``..``, drive letters
+    (``C:\\x`` replaces everything to its left when joined with pathlib) and characters
+    Windows rejects must not reach the filesystem.
+    """
+    cleaned = _SESSION_DIR_UNSAFE_RE.sub("_", str(session_id or "").strip())
+    cleaned = cleaned[:_SESSION_DIR_MAX_LENGTH].strip(". ")
+    if not cleaned:
+        return "session"
+    if cleaned.split(".", 1)[0].upper() in _WINDOWS_RESERVED_NAMES:
+        return f"_{cleaned}"
+    return cleaned
 
 
 def skinny_output_path(
@@ -559,6 +592,7 @@ def skinny_output_path(
     session_id: str,
     content_hash: str,
 ) -> Path:
+    session_id = safe_skinny_session_dirname(session_id)
     hash_part = content_hash[:12]
     workspace = _payload_cwd(payload)
     if workspace.is_dir():
@@ -629,6 +663,112 @@ def persist_skill_directories_to_session_log(payload: dict[str, Any]) -> bool:
 
 def _read_intercept_allow(agent: str) -> str:
     return format_pre_tool_response(agent=agent, permission="allow")
+
+
+_READ_PATH_FIELDS = ("path", "file_path", "filePath")
+
+
+def _redirected_read_input(payload: dict[str, Any], new_path: str, *, agent: str) -> dict[str, Any]:
+    """Return the Read tool input that points at *new_path*.
+
+    Claude Code and Codex replace the whole input object with ``updatedInput``, and Claude's
+    Read names its argument ``file_path``: keep the caller's other arguments and rewrite the
+    path field it actually used. Cursor merges ``updated_input`` and reads ``path``.
+    """
+    if agent not in {"claude", "codex"}:
+        return {"path": new_path}
+    _tool_name, tool_input = extract_read_tool_call(payload)
+    if tool_input is None:
+        return {"path": new_path}
+    for field in _READ_PATH_FIELDS:
+        raw = tool_input.get(field)
+        if isinstance(raw, str) and raw.strip():
+            return {**tool_input, field: new_path}
+    return {"path": new_path}
+
+
+def _load_skill_deny_policy(
+    payload: dict[str, Any],
+    *,
+    agent: str,
+) -> tuple[dict[str, Any], tuple[str, ...]]:
+    from cyt.permissions.runtime import resolve_effective_permissions
+    from cyt_client.skills import _load_merged_config_for_payload
+
+    config = _load_merged_config_for_payload(payload)
+    effective = resolve_effective_permissions(config=config, agent=agent)
+    return config, tuple(effective.skills.deny)
+
+
+def _skill_denied_by_policy(
+    read_path: str,
+    *,
+    config: dict[str, Any],
+    deny_entries: tuple[str, ...],
+) -> str | None:
+    """Return the policy name when *read_path* is a skill disabled by *deny_entries*."""
+    from cyt.hook.workspace_config import hook_workspace_from_config
+    from cyt.permissions.inventory.skills import skill_policy_name_from_path
+    from cyt.permissions.match import is_skill_permission_denied
+
+    skill_path = Path(read_path).expanduser()
+    workspace = hook_workspace_from_config(config)
+    policy_name, _ = skill_policy_name_from_path(skill_path)
+    denied = is_skill_permission_denied(
+        skill_name=policy_name,
+        skill_path=skill_path,
+        deny_entries=deny_entries,
+        base=Path(str(workspace)).expanduser() if workspace else None,
+    )
+    return policy_name if denied else None
+
+
+def _skill_read_permission_deny(
+    payload: dict[str, Any],
+    *,
+    read_path: str,
+    agent: str,
+) -> str | None:
+    """Return deny stdout when CYT permissions disable the skill at *read_path*.
+
+    Runs before every local shortcut (partial reads, full mode, empty query, daemon down),
+    so a disabled skill is refused whichever branch the Read would otherwise take. When the
+    policy cannot be loaded the Read is allowed, because nothing says a deny is configured.
+    Once a skills deny list is known, a failing check denies.
+    """
+    try:
+        config, deny_entries = _load_skill_deny_policy(payload, agent=agent)
+    except Exception as exc:
+        print(
+            f"cyt-client: skill permission check skipped (policy unavailable): {exc!r}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return None
+    if not deny_entries:
+        return None
+    try:
+        denied_name = _skill_denied_by_policy(
+            read_path,
+            config=config,
+            deny_entries=deny_entries,
+        )
+    except Exception as exc:
+        return format_pre_tool_response(
+            agent=agent,
+            permission="deny",
+            user_message=(
+                "Skill read denied: CYT skill permissions are configured but could not be "
+                f"evaluated ({exc!r})."
+            ),
+        )
+    if denied_name is None:
+        return None
+    return format_pre_tool_response(
+        agent=agent,
+        permission="deny",
+        user_message=f"Skill {denied_name!r} is disabled by CYT permissions",
+    )
 
 
 def _original_path_for_skinny_read(read_path: str, index: SessionLogIndex) -> str | None:
@@ -853,7 +993,7 @@ def _read_intercept_from_daemon(
         return format_pre_tool_response(
             agent=agent,
             permission="allow",
-            updated_input={"path": updated_input["path"]},
+            updated_input=_redirected_read_input(payload, updated_input["path"], agent=agent),
         )
 
     _notify_skill_used_feedback(payload, read_path)
@@ -874,6 +1014,10 @@ def handle_before_read_file_intercept(payload: dict[str, Any]) -> str:
     outside = _read_intercept_outside_skill_dirs(enriched, read_path, agent)
     if outside is not None:
         return outside
+
+    permission_deny = _skill_read_permission_deny(enriched, read_path=read_path, agent=agent)
+    if permission_deny is not None:
+        return permission_deny
 
     local, _meta = _read_intercept_decision(enriched, read_path=read_path, agent=agent)
     if local is not None:
@@ -904,6 +1048,10 @@ def handle_read_intercept(
     outside = _read_intercept_outside_skill_dirs(enriched, read_path, agent)
     if outside is not None:
         return outside
+
+    permission_deny = _skill_read_permission_deny(enriched, read_path=read_path, agent=agent)
+    if permission_deny is not None:
+        return permission_deny
 
     if has_partial_read_params(tool_input):
         _notify_skill_used_feedback(enriched, read_path)

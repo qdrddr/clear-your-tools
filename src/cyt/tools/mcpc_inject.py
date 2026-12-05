@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import OrderedDict
 from typing import Any, cast
 
 from cyt.injection.mcpc_pre_exposed import McpcPreExposureFlags, compute_mcpc_pre_exposure_flags
+from cyt.platform.compat import is_windows
 
 __all__ = [
     "compute_mcpc_pre_exposure_flags",
 ]
 from cyt.tools.inject import (
     _agent_tools_open_tag,
+    _escape_json_angle_brackets,
     _finalize_agent_tools_block,
     _format_examples_block,
     _xml_single_quoted_attr,
@@ -26,6 +29,11 @@ _MCPC_WORKSPACE_NOTE = (
     "Unless noted otherwise, pass the current project's workspace_roots/path as the repository cwd dir. "
     "You may generate a shell script that runs multiple mcpc commands at once."
 )
+
+# Names left unquoted (``@session``, ``tool-name``) in POSIX shells; on Windows
+# ``_cli_token`` still quotes a leading ``@``. The PreToolUse parser
+# (cyt_client.mcpc_shell) accepts both forms.
+_CLI_SAFE_TOKEN_RE = re.compile(r"@?[A-Za-z0-9_.:/-]+")
 
 _AGENT_TOOLS_DESCRIPTION = (
     "Pruned MCP tool definitions below-minimized JSON with relevant properties and enums only for selection. "
@@ -199,10 +207,40 @@ def _shell_single_quoted(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
+def _cli_json_literal(payload: dict[str, object]) -> str:
+    """Return the JSON payload as a single-quoted literal for the agent's shell."""
+    if is_windows():
+        # The agent's shell is PowerShell or Git Bash. The POSIX apostrophe escape is
+        # invalid PowerShell and Windows PowerShell 5.1 re-encodes piped non-ASCII text,
+        # so emit pure ASCII JSON with apostrophes as a JSON unicode escape: one literal
+        # that both shells pass through unchanged.
+        encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
+        return "'" + encoded.replace("'", "\\u0027") + "'"
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    return _shell_single_quoted(encoded)
+
+
+def _cli_token(value: str) -> str:
+    """Return a server-supplied session or tool name as one inert shell token.
+
+    On Windows a leading ``@`` is quoted: PowerShell reads a bare ``@cn7`` as splatting
+    and drops the argument. The PreToolUse parser accepts the quoted form.
+    """
+    if _CLI_SAFE_TOKEN_RE.fullmatch(value) and not (is_windows() and value.startswith("@")):
+        return value
+    # Local import: the cyt.mcpc package __init__ pulls in the whole catalog stack.
+    from cyt.mcpc.shell_quote import quote_agent_shell_arg, single_line
+
+    quoted = quote_agent_shell_arg(single_line(value))
+    # The line sits inside ``<cli>``: a name holding ``</tool>`` must not close the tag.
+    return quoted.replace("<", "&lt;").replace(">", "&gt;")
+
+
 def _cli_example(session: str, tool_name: str, input_schema: dict[str, Any]) -> str:
     payload = _cli_payload_from_input_schema(_input_schema_only(input_schema))
-    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-    return f"echo {_shell_single_quoted(encoded)} | mcpc {session} tools-call {tool_name}"
+    # Schema defaults/enums come from the server: ``<``/``>`` only occur inside JSON strings.
+    literal = _escape_json_angle_brackets(_cli_json_literal(payload))
+    return f"echo {literal} | mcpc {_cli_token(session)} tools-call {_cli_token(tool_name)}"
 
 
 def _format_mcpc_tool_item(
@@ -231,7 +269,7 @@ def _format_mcpc_tool_item(
         cli_line,
         "</cli>",
         "<json-schema>",
-        minimize_json_single_quotes(schema_body),
+        _escape_json_angle_brackets(minimize_json_single_quotes(schema_body)),
         "</json-schema>",
     ]
     if examples_block := _format_examples_block(tool):

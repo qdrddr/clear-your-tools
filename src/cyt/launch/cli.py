@@ -72,7 +72,10 @@ def add_shared_upstream_args(parser: argparse.ArgumentParser) -> None:
         "--config",
         type=Path,
         default=None,
-        help="Path to config.yaml (default: ./config.yaml, then ~/.config/cyt/config.yaml)",
+        help=(
+            "Path to config.yaml (default: ~/.config/cyt/config.yaml; ./config.yaml "
+            "only when CYT_LOAD_CWD_CONFIG=1)"
+        ),
     )
     parser.add_argument(
         "--upstream",

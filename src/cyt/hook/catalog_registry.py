@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from cyt.cyt_mcp.catalog_disk import raw_catalog_content_hash
+from cyt.platform.atomic import replace_with_retry
 
 logger = logging.getLogger(__name__)
 
@@ -243,7 +244,7 @@ def _write_registry_snapshot_file(payload: list[dict[str, Any]]) -> None:
     REGISTRY_SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
     tmp = REGISTRY_SNAPSHOT_DIR / f"registrations.{uuid.uuid4().hex}.tmp"
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(REGISTRY_SNAPSHOT_FILE)
+    replace_with_retry(tmp, REGISTRY_SNAPSHOT_FILE)
 
 
 def _registry_snapshot_payload_locked() -> list[dict[str, Any]]:
@@ -627,15 +628,15 @@ def list_catalog_registrations() -> list[dict[str, Any]]:
 def _sync_live_registrations_from_daemon() -> int:
     """Merge live hook-daemon registrations into this process (CLI / proxy readers)."""
     from urllib.error import URLError
-    from urllib.request import urlopen
 
     from cyt.hook.daemon_client import resolve_hook_path
+    from cyt_client.transport import loopback_urlopen
 
     status_url = resolve_hook_path("/hook/catalog/status")
     if not status_url:
         return 0
     try:
-        with urlopen(status_url, timeout=1.5) as response:
+        with loopback_urlopen(status_url, timeout=1.5) as response:
             payload = json.loads(response.read())
     except (URLError, TimeoutError, OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return 0

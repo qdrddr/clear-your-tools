@@ -30,6 +30,8 @@ DEREGISTER_PATH = "/hook/catalog/deregister"
 # Full ws catalogs (100+ tools) can exceed 2s because the hook daemon rebuilds
 # master caches synchronously during /hook/catalog/register.
 PUSH_TIMEOUT_SECONDS = 30.0
+# Deregister runs while the gateway shuts down; the agent kills a process that lingers.
+DEREGISTER_TIMEOUT_SECONDS = 2.0
 
 _RETRY_DELAYS_SECONDS = (1.0, 2.0, 5.0, 10.0)
 
@@ -130,7 +132,12 @@ def _catalog_hash(cache: RuntimeToolCache) -> str:
     return catalog_tools_content_hash(cache.snapshot())
 
 
-def _post_json(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+def _post_json(
+    url: str,
+    payload: dict[str, Any],
+    *,
+    timeout: float = PUSH_TIMEOUT_SECONDS,
+) -> tuple[int, dict[str, Any] | None]:
     data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = Request(
         url,
@@ -139,8 +146,8 @@ def _post_json(url: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any] |
         method="POST",
     )
     try:
-        with urlopen(request, timeout=PUSH_TIMEOUT_SECONDS) as response:
-            code = response.getcode()
+        with urlopen(request, timeout=timeout) as response:
+            code = response.status
             status = int(code) if isinstance(code, int) else 200
             body_text = response.read().decode("utf-8", errors="replace").strip()
             if not body_text:
@@ -188,7 +195,12 @@ async def _refresh_permissions_catalog(context: PushContext, *, key: str) -> boo
     if len(context.cache.snapshot()) == 0:
         from cyt_mcp.catalog_build import hydrate_runtime_cache
 
-        hydrate_runtime_cache(context.cache, context.config_holder.config)
+        await asyncio.to_thread(
+            hydrate_runtime_cache,
+            context.cache,
+            context.config_holder.config,
+            only_if_empty=True,
+        )
     if len(context.cache.snapshot()) == 0:
         await refresh_catalog_cache(
             context.server,
@@ -201,17 +213,6 @@ async def _refresh_permissions_catalog(context: PushContext, *, key: str) -> boo
     new_hash = _catalog_hash(context.cache)
     _last_success_hash.pop(key, None)
     return new_hash != old_hash or deny_before != deny_after
-
-
-def _refresh_permissions_catalog_sync(context: PushContext, *, key: str) -> bool:
-    """Sync variant for background push threads without a running event loop."""
-    import asyncio
-
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return asyncio.run(_refresh_permissions_catalog(context, key=key))
-    raise RuntimeError("_refresh_permissions_catalog_sync requires no running event loop")
 
 
 async def _maybe_reload_permissions(
@@ -229,7 +230,10 @@ async def _maybe_reload_permissions(
 
     should_notify = await _refresh_permissions_catalog(context, key=key)
     if context.list_changed_middleware is not None and should_notify:
-        await notify_all_sessions_list_changed(context.list_changed_middleware)
+        await notify_all_sessions_list_changed(
+            context.list_changed_middleware,
+            cache=context.cache,
+        )
 
 
 def _push_hash_only(
@@ -342,13 +346,9 @@ def schedule_catalog_push(
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        thread = threading.Thread(
-            target=_push_sync_with_retry,
-            args=(config, cache),
-            name="cyt-mcp-catalog-push",
-            daemon=True,
-        )
-        thread.start()
+        # The push reloads permissions and notifies sessions, which belong to the server
+        # loop; driving them from another thread's loop would corrupt both.
+        logger.debug("cyt-mcp catalog push skipped: no running event loop")
         return
 
     key = _instance_key(config)
@@ -430,45 +430,29 @@ async def _push_immediate_legacy(config: AggregatorConfig, cache: RuntimeToolCac
         await _maybe_reload_permissions(key=key, revision=revision, context=active)
 
 
-def _push_sync_with_retry(config: AggregatorConfig, cache: RuntimeToolCache) -> None:
+def clear_catalog_push_state(config: AggregatorConfig) -> None:
+    """Drop this instance's push bookkeeping and stop its retry task (event-loop thread)."""
     key = _instance_key(config)
-    delay_index = 0
-    while True:
-        active = _resolve_push_context(key)
-        push_config = active.config_holder.config if active is not None else config
-        push_cache = active.cache if active is not None else cache
-        success, revision = _push_once(push_config, push_cache)
-        if success and revision:
-            last = _last_permissions_revision.get(key, 0)
-            if revision > last:
-                _last_permissions_revision[key] = revision
-                context = _push_contexts.get(key)
-                if context is not None:
-                    should_notify = _refresh_permissions_catalog_sync(context, key=key)
-                    if should_notify and context.list_changed_middleware is not None:
-                        import asyncio
-
-                        try:
-                            asyncio.run(
-                                notify_all_sessions_list_changed(
-                                    context.list_changed_middleware,
-                                ),
-                            )
-                        except Exception as exc:
-                            logger.warning(
-                                "cyt-mcp: sync permissions reload list_changed failed: %s",
-                                exc,
-                            )
-        if success:
-            return
-        delay = _RETRY_DELAYS_SECONDS[min(delay_index, len(_RETRY_DELAYS_SECONDS) - 1)]
-        delay_index = min(delay_index + 1, len(_RETRY_DELAYS_SECONDS) - 1)
-        import time
-
-        time.sleep(delay)
+    with _push_lock:
+        _last_success_hash.pop(key, None)
+        _last_permissions_revision.pop(key, None)
+        task = _push_tasks.pop(key, None)
+    if task is not None and not task.done():
+        try:
+            # Task.cancel is not thread-safe; hand it to the loop that owns the task.
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass  # loop already closed: the task died with it
+    unregister_push_context(config)
 
 
-def deregister_catalog_push(config: AggregatorConfig) -> None:
+def deregister_catalog_push(
+    config: AggregatorConfig,
+    *,
+    timeout: float = DEREGISTER_TIMEOUT_SECONDS,
+) -> None:
+    # Local cleanup first: the network call below may be cut short at shutdown.
+    clear_catalog_push_state(config)
     url = resolve_hook_register_url()
     if not url:
         return
@@ -481,15 +465,6 @@ def deregister_catalog_push(config: AggregatorConfig) -> None:
         "instance_id": _instance_id,
     }
     try:
-        _post_json(deregister_url, body)
+        _post_json(deregister_url, body, timeout=timeout)
     except Exception as exc:
         logger.debug("cyt-mcp catalog deregister failed: %s", exc)
-
-    key = _instance_key(config)
-    with _push_lock:
-        _last_success_hash.pop(key, None)
-        _last_permissions_revision.pop(key, None)
-        task = _push_tasks.pop(key, None)
-        if task is not None and not task.done():
-            task.cancel()
-    unregister_push_context(config)

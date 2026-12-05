@@ -61,7 +61,7 @@ def when_stub_transform(gherkin_context: GherkinContext) -> None:
 def then_minimal_stub_schema(gherkin_context: GherkinContext) -> None:
     stub = gherkin_context.payload["stubs"][0]
     mcp_tool = stub.to_mcp_tool()
-    assert mcp_tool.inputSchema == {"type": "object", "properties": {}}
+    assert mcp_tool.input_schema == {"type": "object", "properties": {}}
 
 
 @then(parsers.parse("catalog export should preserve the full tool name {name}"))

@@ -67,6 +67,15 @@ func importLibName(triplet string) string {
 	return ""
 }
 
+// mingwImportLibName is the GNU-style import library for cyt_indexer.dll that
+// cgo's MinGW linker resolves -lcyt_indexer to, ahead of the MSVC cyt_indexer.lib.
+func mingwImportLibName(triplet string) string {
+	if isWindowsMSVC(triplet) {
+		return "libcyt_indexer.a"
+	}
+	return ""
+}
+
 func resolveTriplet() (string, error) {
 	if env := strings.TrimSpace(os.Getenv("CYT_RUST_TARGET")); env != "" {
 		if err := validateTriplet(env); err != nil {

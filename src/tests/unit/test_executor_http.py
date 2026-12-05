@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from collections.abc import Coroutine
 from pathlib import Path
@@ -132,6 +133,9 @@ def test_write_disk_catalog_rewrites_when_schema_changes(tmp_path: Path) -> None
         ),
         encoding="utf-8",
     )
+    # Age the file: the rewrite can land in the same coarse file-time tick (Windows).
+    aged = time.time() - 60
+    os.utime(path, (aged, aged))
     mtime_before = path.stat().st_mtime_ns
     new_hash = raw_catalog_content_hash(new_tools)
 

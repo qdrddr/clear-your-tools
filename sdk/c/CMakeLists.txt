@@ -73,9 +73,44 @@ else()
     set(CYT_STATIC_LIB "${CYT_ARTIFACT_DIR}/libcyt_indexer.a")
 endif()
 
+# System libraries a Rust staticlib needs from its consumer (rustc --print
+# native-static-libs; on Windows windows.0.52.0.lib resolves to kernel32/ntdll).
+if(WIN32)
+    set(CYT_STATIC_SYSTEM_LIBS kernel32 ntdll userenv ws2_32 dbghelp)
+elseif(APPLE)
+    set(CYT_STATIC_SYSTEM_LIBS "-framework Security" pthread)
+else()
+    set(CYT_STATIC_SYSTEM_LIBS m dl pthread)
+endif()
+
+# The build script needs a real bash. On Windows, C:\Windows\System32\bash.exe
+# (and the WindowsApps alias) is the WSL launcher: it runs the Linux toolchain,
+# which cannot produce *-pc-windows-msvc libraries. Prefer Git for Windows.
+set(_cyt_bash_hints)
+if(WIN32)
+    foreach(_cyt_pf "$ENV{ProgramW6432}" "$ENV{ProgramFiles}" "$ENV{LOCALAPPDATA}/Programs")
+        if(_cyt_pf)
+            list(APPEND _cyt_bash_hints "${_cyt_pf}/Git/bin" "${_cyt_pf}/Git/usr/bin")
+        endif()
+    endforeach()
+endif()
+find_program(CYT_BASH NAMES bash HINTS ${_cyt_bash_hints} DOC "bash used to run build-c-lib.sh")
+if(NOT CYT_BASH)
+    message(FATAL_ERROR "bash not found; install Git for Windows or MSYS2 (Windows), or pass -DCYT_BASH=<path>")
+endif()
+if(WIN32)
+    file(TO_CMAKE_PATH "${CYT_BASH}" _cyt_bash_path)
+    string(TOLOWER "${_cyt_bash_path}" _cyt_bash_path)
+    if(_cyt_bash_path MATCHES "/(system32|sysnative|windowsapps)/bash\\.exe$")
+        message(FATAL_ERROR
+            "CYT_BASH resolves to the WSL launcher (${CYT_BASH}), which cannot build "
+            "${CYT_RUST_TARGET}. Install Git for Windows or pass -DCYT_BASH=<Git or MSYS2 bash.exe>.")
+    endif()
+endif()
+
 add_custom_command(
     OUTPUT "${CYT_SHARED_LIB}"
-    COMMAND bash "${CYT_BUILD_SCRIPT}" --target "${CYT_RUST_TARGET}" ${_cyt_build_profile_flag}
+    COMMAND "${CYT_BASH}" "${CYT_BUILD_SCRIPT}" --target "${CYT_RUST_TARGET}" ${_cyt_build_profile_flag}
     WORKING_DIRECTORY "${CYT_REPO_ROOT}"
     COMMENT "Building cyt-indexer ffi for ${CYT_RUST_TARGET}"
     VERBATIM
@@ -128,6 +163,7 @@ if(CYT_BUILD_STATIC)
     set_target_properties(cyt_indexer_static PROPERTIES
         IMPORTED_LOCATION "${CYT_STATIC_LIB}"
         INTERFACE_INCLUDE_DIRECTORIES "${CYT_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES "${CYT_STATIC_SYSTEM_LIBS}"
     )
     add_dependencies(cyt_indexer_static cyt_indexer_build)
     add_library(CYT::cyt_indexer_static ALIAS cyt_indexer_static)
@@ -146,7 +182,7 @@ function(cyt_add_example name source)
     elseif(APPLE)
         add_dependencies("${name}" cyt_stage_dylib)
         add_custom_command(TARGET "${name}" POST_BUILD
-            COMMAND bash -c "set -euo pipefail; bin=\"$<TARGET_FILE:${name}>\"; for old in \"${CYT_DEPS_DYLIB}\" \"${CYT_SHARED_LIB}\"; do install_name_tool -change \"$old\" \"@loader_path/libcyt_indexer.dylib\" \"$bin\" || true; done"
+            COMMAND "${CYT_BASH}" -c "set -euo pipefail; bin=\"$<TARGET_FILE:${name}>\"; for old in \"${CYT_DEPS_DYLIB}\" \"${CYT_SHARED_LIB}\"; do install_name_tool -change \"$old\" \"@loader_path/libcyt_indexer.dylib\" \"$bin\" || true; done"
             COMMENT "Fix ${name} dylib load path"
             VERBATIM
         )
@@ -173,22 +209,33 @@ endif()
 include(GNUInstallDirs)
 
 if(CYT_INSTALL)
+    # Install-relative locations; CYTConfig.cmake resolves them against the
+    # install prefix, so the installed package does not point at this checkout.
+    set(CYT_INSTALL_INCLUDE_DIR "${CMAKE_INSTALL_INCLUDEDIR}/cyt")
+    set(CYT_INSTALL_LIB_DIR "${CMAKE_INSTALL_LIBDIR}/${CYT_RUST_TARGET}")
+    if(WIN32)
+        # Executables find a DLL next to them or on PATH, never under lib/.
+        set(CYT_INSTALL_RUNTIME_DIR "${CMAKE_INSTALL_BINDIR}")
+    else()
+        set(CYT_INSTALL_RUNTIME_DIR "${CYT_INSTALL_LIB_DIR}")
+    endif()
+
     install(FILES "${CYT_INCLUDE_DIR}/cyt_indexer.h"
-        DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/cyt"
+        DESTINATION "${CYT_INSTALL_INCLUDE_DIR}"
     )
     if(CYT_BUILD_SHARED)
         install(FILES "${CYT_SHARED_LIB}"
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}/${CYT_RUST_TARGET}"
+            DESTINATION "${CYT_INSTALL_RUNTIME_DIR}"
         )
         if(WIN32)
             install(FILES "${CYT_IMPORT_LIB}"
-                DESTINATION "${CMAKE_INSTALL_LIBDIR}/${CYT_RUST_TARGET}"
+                DESTINATION "${CYT_INSTALL_LIB_DIR}"
             )
         endif()
     endif()
     if(CYT_BUILD_STATIC)
         install(FILES "${CYT_STATIC_LIB}"
-            DESTINATION "${CMAKE_INSTALL_LIBDIR}/${CYT_RUST_TARGET}"
+            DESTINATION "${CYT_INSTALL_LIB_DIR}"
         )
     endif()
 
@@ -197,7 +244,7 @@ if(CYT_INSTALL)
         "${CMAKE_CURRENT_SOURCE_DIR}/cmake/CYTConfig.cmake.in"
         "${CMAKE_CURRENT_BINARY_DIR}/CYTConfig.cmake"
         INSTALL_DESTINATION "${CMAKE_INSTALL_LIBDIR}/cmake/CYT"
-        PATH_VARS CYT_TARGET_DIR CYT_INCLUDE_DIR
+        PATH_VARS CYT_INSTALL_INCLUDE_DIR CYT_INSTALL_LIB_DIR CYT_INSTALL_RUNTIME_DIR
     )
     write_basic_package_version_file(
         "${CMAKE_CURRENT_BINARY_DIR}/CYTConfigVersion.cmake"

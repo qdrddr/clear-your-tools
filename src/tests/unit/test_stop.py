@@ -24,7 +24,7 @@ def test_stop_all_stops_hook_daemon_then_remaining_proxies() -> None:
 def test_stop_cli_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["cyt", "stop", "--verbose"])
     called_verbose: bool | None = None
-    called_config_path: Path | None | object = object()
+    called_config_path: Path | object | None = object()
 
     def fake_stop_all(*, verbose: bool = False, config_path: Path | None = None) -> None:
         nonlocal called_verbose, called_config_path

@@ -7,7 +7,20 @@ from typing import Any, Literal
 
 from cyt.config import max_prune_batch_workers
 
-MAX_PRUNE_BATCH_WORKERS = max_prune_batch_workers()
+
+def _import_time_max_prune_batch_workers() -> int:
+    """Resolve the worker cap without letting an unwritable home break ``import cyt.pruning``.
+
+    ``load_config()`` creates ``~/.config/cyt/config.yaml`` on first use; on a read-only or
+    redirected profile that raises ``OSError``, so fall back to the bundled defaults.
+    """
+    try:
+        return max_prune_batch_workers()
+    except OSError:
+        return max_prune_batch_workers({})
+
+
+MAX_PRUNE_BATCH_WORKERS = _import_time_max_prune_batch_workers()
 
 SkillsStage = Literal["bm25", "rerank", "llm"]
 WorkUnitKind = Literal[

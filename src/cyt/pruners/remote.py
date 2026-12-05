@@ -15,6 +15,7 @@ from cyt.config import (
     load_user_config_overlay,
     model_responses_api,
     pruning_stage_model_nick,
+    pruning_stage_timeout_seconds,
     remote_model_entry,
     resolve_model,
     stats_provider_for_entry,
@@ -36,6 +37,7 @@ class RemotePruningSettings:
         "provider",
         "provider_dns",
         "responses_api",
+        "timeout_seconds",
     )
 
     def __init__(
@@ -47,6 +49,7 @@ class RemotePruningSettings:
         provider_dns: str | None,
         *,
         responses_api: bool = False,
+        timeout_seconds: float | None = None,
     ) -> None:
         self.model_name = model_name
         self.api_key = api_key
@@ -54,6 +57,7 @@ class RemotePruningSettings:
         self.provider = provider
         self.provider_dns = provider_dns
         self.responses_api = responses_api
+        self.timeout_seconds = timeout_seconds
 
     def with_api_key(self, api_key: str) -> RemotePruningSettings:
         return RemotePruningSettings(
@@ -63,6 +67,7 @@ class RemotePruningSettings:
             self.provider,
             self.provider_dns,
             responses_api=self.responses_api,
+            timeout_seconds=self.timeout_seconds,
         )
 
 
@@ -86,8 +91,13 @@ class PrunerSettingsCache:
         *,
         config: dict[str, Any],
         upstream_key_var: str,
+        upstream_host: str | None = None,
     ) -> PrunerSettingsCache:
-        """Clone cache entries whose configured key var matches the upstream provider."""
+        """Clone cache entries whose configured key var matches the upstream provider.
+
+        With *upstream_host*, a stage whose ``base_url`` points at a different host
+        keeps its own key: the inbound agent token only goes back to its own provider.
+        """
         return PrunerSettingsCache(
             llm=_override_stage_auth(
                 self.llm,
@@ -95,6 +105,7 @@ class PrunerSettingsCache:
                 token=token,
                 config=config,
                 upstream_key_var=upstream_key_var,
+                upstream_host=upstream_host,
             ),
             rerank=_override_stage_auth(
                 self.rerank,
@@ -102,6 +113,7 @@ class PrunerSettingsCache:
                 token=token,
                 config=config,
                 upstream_key_var=upstream_key_var,
+                upstream_host=upstream_host,
             ),
         )
 
@@ -152,13 +164,24 @@ def _override_stage_auth(
     token: str,
     config: dict[str, Any],
     upstream_key_var: str,
+    upstream_host: str | None = None,
 ) -> RemotePruningSettings | None:
     if settings is None:
         return None
     stage_key_var = _stage_key_var_name(config, stage)
     if stage_key_var != upstream_key_var:
         return settings
+    if upstream_host and not _same_host(settings.base_url, upstream_host):
+        return settings
     return settings.with_api_key(token)
+
+
+def _same_host(base_url: str | None, upstream_host: str) -> bool:
+    """True when *base_url* is unset (provider default) or targets *upstream_host*."""
+    if not base_url:
+        return True
+    host = urlparse(str(base_url)).hostname or ""
+    return host.lower().rstrip(".") == upstream_host.lower().rstrip(".")
 
 
 def _apply_stage_env_auth(
@@ -228,4 +251,5 @@ def resolve_remote_pruning_settings(
         provider=str(provider) if provider else None,
         provider_dns=provider_dns,
         responses_api=responses_api or model_responses_api(entry),
+        timeout_seconds=pruning_stage_timeout_seconds(cfg, pipeline_name),
     )

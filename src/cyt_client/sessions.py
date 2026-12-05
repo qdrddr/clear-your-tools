@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from cyt_client.agent import infer_harness_agent
+from cyt_client.agent_home import expand_agent_home_rel
 from cyt_client.paths import expand_home_path
 from cyt_client.rules_file import is_valid_workspace_root, workspace_root_from_payload
 from cyt_client.skills import _payload_cwd
@@ -57,11 +58,14 @@ def _safe_session_filename(session_id: str) -> str:
 
 
 def sessions_dir_for_agent(agent: str) -> Path:
-    """Return agent-home session directory ``~/.<agent>/cyt/sessions``."""
+    """Return agent-home session directory ``~/.<agent>/cyt/sessions``.
+
+    ``~/.claude`` and ``~/.codex`` follow ``CLAUDE_CONFIG_DIR`` / ``CODEX_HOME``.
+    """
     if agent not in _AGENT_SESSION_DIRS:
         return _CONFIG_SESSIONS_DIR
     _project_rel, home_rel = _AGENT_SESSION_DIRS[agent]
-    return expand_home_path(home_rel)
+    return expand_agent_home_rel(home_rel)
 
 
 def index_of_latest_compaction(entries: list[dict[str, Any]]) -> int | None:
@@ -114,7 +118,7 @@ def sessions_dir_for_payload(payload: dict[str, Any]) -> Path:
 
     if agent is not None:
         _project_rel, home_rel = _AGENT_SESSION_DIRS[agent]
-        return expand_home_path(home_rel)
+        return expand_agent_home_rel(home_rel)
 
     return _CONFIG_SESSIONS_DIR
 
@@ -144,7 +148,8 @@ def read_session_log_file(path: Path) -> tuple[str | None, list[dict[str, Any]]]
 
     agent: str | None = None
     items: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    # utf-8-sig: logs created by PowerShell 5.1 (Set-Content -Encoding utf8) start with a BOM.
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         record = _parse_jsonl_line(line)
         if record is None:
             continue

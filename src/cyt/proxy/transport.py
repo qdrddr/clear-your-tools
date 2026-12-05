@@ -6,7 +6,7 @@ import asyncio
 import json
 import os
 import sys
-from collections.abc import AsyncIterator, Coroutine
+from collections.abc import AsyncIterator, Coroutine, Mapping
 from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
@@ -18,9 +18,33 @@ from starlette.requests import Request
 from starlette.responses import Response, StreamingResponse
 from starlette.types import ASGIApp
 
+from cyt.cli.exit import INTERRUPTED_EXIT_CODE as INTERRUPTED_EXIT_CODE
+from cyt.platform.atomic import replace_with_retry
 from cyt.platform.filelock import exclusive_file_lock
+from cyt.proxy.private_file import open_private_append, write_private_text
 
-INTERRUPTED_EXIT_CODE = 130
+# Debug request dumps are rewritten on every request, so cap them: past this size the file
+# moves to ``<name>.1`` (replacing the previous one) and a fresh array starts.
+DEBUG_JSON_MAX_BYTES = 32 * 1024 * 1024
+
+REDACTED_HEADERS = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "api-key",
+        "anthropic-api-key",
+        "openai-api-key",
+        "x-goog-api-key",
+        "cookie",
+        "set-cookie",
+        "cf-access-client-secret",
+        "cf-access-jwt-assertion",
+    },
+)
+_AUTH_SCHEME_HEADERS = frozenset({"authorization", "proxy-authorization"})
+_REDACT_KEEP_CHARS = 4
+_REDACT_MIN_LENGTH = 12
 
 debug_endpoint_proxy_log_path: ContextVar[Path | None] = ContextVar(
     "debug_endpoint_proxy_log_path",
@@ -53,6 +77,28 @@ def filter_headers(headers: httpx.Headers | dict[str, str]) -> dict[str, str]:
     return {k: v for k, v in headers.items() if k.lower() not in HOP_BY_HOP}
 
 
+def _redact_secret(secret: str) -> str:
+    if len(secret) < _REDACT_MIN_LENGTH:
+        return "[redacted]"
+    return f"[redacted]...{secret[-_REDACT_KEEP_CHARS:]}"
+
+
+def redact_headers(headers: Mapping[str, str]) -> dict[str, str]:
+    """Copy *headers* with credentials masked (auth scheme and last 4 characters kept)."""
+    redacted: dict[str, str] = {}
+    for key, value in headers.items():
+        lowered = key.lower()
+        if lowered not in REDACTED_HEADERS:
+            redacted[key] = value
+            continue
+        scheme, sep, secret = value.strip().partition(" ")
+        if lowered in _AUTH_SCHEME_HEADERS and sep and secret.strip():
+            redacted[key] = f"{scheme} {_redact_secret(secret.strip())}"
+        else:
+            redacted[key] = _redact_secret(value.strip())
+    return redacted
+
+
 def header_content_encoding(headers: dict[str, str]) -> str | None:
     return headers.get("content-encoding") or headers.get("connect-content-encoding")
 
@@ -63,12 +109,12 @@ def append_debug_log_block(path: Path, *, label: str, content: str) -> None:
     timestamp = datetime.now(UTC).isoformat()
     body = content if content.endswith("\n") else f"{content}\n"
     block = f"--- {timestamp} {label} ---\n{body}"
-    with path.open("a", encoding="utf-8") as f:
+    with os.fdopen(open_private_append(path), "a", encoding="utf-8") as f:
         f.write(block)
 
 
 def append_debug_json_entry(path: Path, entry: dict[str, Any]) -> None:
-    """Append a request object to a JSON array debug file (never rotates/truncates)."""
+    """Append a request object to a JSON array debug file (owner-only, size-capped)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(f".{path.name}.lock")
     with (
@@ -77,6 +123,8 @@ def append_debug_json_entry(path: Path, entry: dict[str, Any]) -> None:
             lock_f.fileno(),
         ),
     ):
+        if path.exists() and path.stat().st_size >= DEBUG_JSON_MAX_BYTES:
+            replace_with_retry(path, path.with_name(f"{path.name}.1"))
         content = path.read_text(encoding="utf-8") if path.exists() else ""
         if content.strip():
             entries = json.loads(content)
@@ -88,9 +136,7 @@ def append_debug_json_entry(path: Path, entry: dict[str, Any]) -> None:
         encoded = json.dumps(entries, indent=2, default=str)
         if not encoded.endswith("\n"):
             encoded += "\n"
-        tmp_path = path.with_name(f".{path.name}.tmp")
-        tmp_path.write_text(encoded, encoding="utf-8")
-        os.replace(tmp_path, path)
+        write_private_text(path, encoded)
 
 
 def append_debug_snapshot(

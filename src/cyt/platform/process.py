@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import re
 import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from datetime import datetime
 
 from cyt.platform.compat import is_windows
@@ -25,12 +27,77 @@ __all__ = [
 _LOCAL_HOST = "127.0.0.1"
 
 
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_SYNCHRONIZE = 0x00100000
+_ERROR_ACCESS_DENIED = 5
+_WAIT_OBJECT_0 = 0
+_WAIT_TIMEOUT = 0x102
+_STILL_ACTIVE = 259
+
+
 def pid_alive(pid: int) -> bool:
+    """Return True when a process with *pid* exists (never signals or kills it)."""
+    if pid <= 0:
+        return False
+    if is_windows():
+        # ``os.kill(pid, 0)`` is CTRL_C_EVENT on Windows, not a liveness probe.
+        return _pid_alive_windows(pid)
     try:
         os.kill(pid, 0)
+    except PermissionError:
+        # The process exists but belongs to another user.
+        return True
     except OSError:
         return False
     return True
+
+
+def _windows_kernel32() -> tuple[ctypes.CDLL, Callable[[], int]] | None:
+    """Return ``(kernel32, get_last_error)``, or ``None`` when ctypes has no Win32 API."""
+    win_dll: Callable[..., ctypes.CDLL] | None = getattr(ctypes, "WinDLL", None)
+    get_last_error: Callable[[], int] | None = getattr(ctypes, "get_last_error", None)
+    if win_dll is None or get_last_error is None:
+        return None
+    kernel32 = win_dll("kernel32", use_last_error=True)
+    # HANDLE is pointer-sized: declare it explicitly (matters on x64 and ARM64).
+    kernel32.OpenProcess.argtypes = [ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
+    kernel32.OpenProcess.restype = ctypes.c_void_p
+    kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+    kernel32.WaitForSingleObject.restype = ctypes.c_ulong
+    kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+    kernel32.GetExitCodeProcess.restype = ctypes.c_int
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    return kernel32, get_last_error
+
+
+def _pid_alive_windows(pid: int) -> bool:
+    api = _windows_kernel32()
+    if api is None:
+        return False
+    kernel32, get_last_error = api
+    handle = kernel32.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION | _SYNCHRONIZE,
+        0,
+        pid,
+    )
+    if not handle:
+        # Access denied means the process exists (e.g. a protected or elevated one).
+        return get_last_error() == _ERROR_ACCESS_DENIED
+    try:
+        # A process object outlives its process while any handle to it stays open,
+        # so opening it is not enough: ask whether it has exited.
+        waited = kernel32.WaitForSingleObject(handle, 0)
+        if waited == _WAIT_TIMEOUT:
+            return True
+        if waited == _WAIT_OBJECT_0:
+            return False
+        exit_code = ctypes.c_ulong(0)
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            return False
+        return exit_code.value == _STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 def find_listen_pids(port: int, *, host: str = _LOCAL_HOST) -> list[int]:
@@ -95,16 +162,42 @@ def _find_listen_pid_unix(port: int) -> int | None:
     return None
 
 
+_WINDOWS_WILDCARD_HOSTS = frozenset({"0.0.0.0", "*", "::", "[::]"})
+# ``netstat`` prints this remote address for listening sockets in every display language;
+# the state column ("LISTENING", "ABHÖREN", "ÉCOUTE", ...) is localized and cannot be matched.
+_NETSTAT_LISTEN_REMOTE_ADDRS = frozenset({"0.0.0.0:0", "[::]:0", "*:*"})
+
+
 def _windows_listen_addr_matches(host_lower: str, addr_lower: str, port_token: str) -> bool:
-    if not addr_lower.endswith(port_token):
+    addr_host, sep, addr_port = addr_lower.rpartition(":")
+    if not sep or f":{addr_port}" != port_token:
         return False
-    if host_lower in ("0.0.0.0", "*"):
+    if host_lower in _WINDOWS_WILDCARD_HOSTS:
         return True
-    if addr_lower.startswith(host_lower):
+    if addr_host in (host_lower, f"[{host_lower}]"):
         return True
-    if addr_lower.startswith(("[::]", "[::1]")):
-        return True
-    return host_lower == "127.0.0.1" and addr_lower.startswith("0.0.0.0")
+    host_is_ipv6 = ":" in host_lower
+    if addr_host == "0.0.0.0":
+        # An IPv4 wildcard listener serves every IPv4 address, loopback included.
+        return not host_is_ipv6
+    if addr_host == "[::]":
+        return host_is_ipv6 or host_lower == "localhost"
+    if addr_host in ("127.0.0.1", "[::1]"):
+        return host_lower == "localhost"
+    return False
+
+
+def _netstat_listen_row(line: str) -> tuple[str, int] | None:
+    """Return ``(local_addr, pid)`` for a listening TCP row of ``netstat -ano``."""
+    parts = line.split()
+    if len(parts) < 5 or parts[0].upper() != "TCP":
+        return None
+    if parts[2] not in _NETSTAT_LISTEN_REMOTE_ADDRS:
+        return None
+    pid_str = parts[-1]
+    if not pid_str.isdigit():
+        return None
+    return parts[1], int(pid_str)
 
 
 def _find_listen_pids_windows(port: int, *, host: str = _LOCAL_HOST) -> list[int]:
@@ -113,6 +206,7 @@ def _find_listen_pids_windows(port: int, *, host: str = _LOCAL_HOST) -> list[int
             ["netstat", "-ano", "-p", "tcp"],
             capture_output=True,
             text=True,
+            errors="replace",
             check=False,
         )
     except OSError:
@@ -124,19 +218,13 @@ def _find_listen_pids_windows(port: int, *, host: str = _LOCAL_HOST) -> list[int
     port_token = f":{port}"
     pids: list[int] = []
     for line in result.stdout.splitlines():
-        stripped = line.strip()
-        if "LISTENING" not in stripped.upper():
+        row = _netstat_listen_row(line)
+        if row is None:
             continue
-        parts = stripped.split()
-        if len(parts) < 5:
-            continue
-        local_addr = parts[1]
-        pid_str = parts[-1]
-        if not pid_str.isdigit():
-            continue
+        local_addr, pid = row
         if not _windows_listen_addr_matches(host_lower, local_addr.casefold(), port_token):
             continue
-        pids.append(int(pid_str))
+        pids.append(pid)
     return list(dict.fromkeys(pids))
 
 
@@ -160,7 +248,8 @@ def _process_start_time_unix(pid: int) -> datetime | None:
         started = datetime.strptime(text, "%a %b %d %H:%M:%S %Y")
     except ValueError:
         return None
-    return started.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    # ``lstart`` is local wall time: resolve the UTC offset for that date (DST), not today's.
+    return started.astimezone()
 
 
 def _process_start_time_windows(pid: int) -> datetime | None:

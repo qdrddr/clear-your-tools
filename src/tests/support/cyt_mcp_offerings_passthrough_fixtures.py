@@ -21,7 +21,6 @@ from mcp.types import (
     ListToolsRequest,
     ReadResourceRequestParams,
 )
-from pydantic.networks import AnyUrl
 
 from cyt_mcp.aggregator import build_aggregator
 from cyt_mcp.config import AggregatorConfig, sample_aggregator_config
@@ -315,7 +314,7 @@ async def list_offerings_via_middleware(
 def make_read_resource_context(uri: str) -> MiddlewareContext[Any]:
     context = MagicMock()
     context.method = "resources/read"
-    context.message = ReadResourceRequestParams(uri=AnyUrl(uri))
+    context.message = ReadResourceRequestParams(uri=uri)
     context.fastmcp_context = None
     return context
 

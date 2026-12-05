@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
+
 from cyt.tools.mcpc_inject import _cli_payload_from_input_schema, format_mcpc_agent_tools
 from tests.support.injection_tier import stamp_tools_tier
+
+
+@pytest.fixture(autouse=True)
+def _posix_cli_recipe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Expected strings use the POSIX recipe; the Windows form is in test_xplat_mcpc_hardening."""
+    monkeypatch.setattr("cyt.tools.mcpc_inject.is_windows", lambda: False)
+    monkeypatch.setattr("cyt.mcpc.shell_quote.is_windows", lambda: False)
+
 
 _QUESTIONS_INPUT_SCHEMA = {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

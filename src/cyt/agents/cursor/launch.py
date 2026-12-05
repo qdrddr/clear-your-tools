@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -24,27 +25,48 @@ from cyt.hook.setup_wizard import (
     _load_json_object,
     cursor_desired_hook_commands,
 )
+from cyt.platform.compat import is_macos, is_windows
+from cyt_client.hook_executable import find_executable_in_dirs, reject_cmd_shim_unsafe_args
 
-_CURSOR_CANDIDATES = (
-    Path("/Applications/Cursor.app/Contents/Resources/app/bin/cursor"),
-    Path.home()
-    / "Applications"
-    / "Cursor.app"
-    / "Contents"
-    / "Resources"
-    / "app"
-    / "bin"
-    / "cursor",
-)
+_MACOS_CURSOR_APP_BIN = Path("Cursor.app") / "Contents" / "Resources" / "app" / "bin"
+_WINDOWS_CURSOR_APP_BIN = Path("cursor") / "resources" / "app" / "bin"
+
+
+def _windows_cursor_candidate_dirs() -> tuple[Path, ...]:
+    dirs: list[Path] = []
+    if local_app := os.environ.get("LOCALAPPDATA", "").strip():
+        # Per-user installer (the default).
+        dirs.append(Path(local_app) / "Programs" / _WINDOWS_CURSOR_APP_BIN)
+    if program_files := os.environ.get("ProgramFiles", "").strip():
+        # System-wide installer.
+        dirs.append(Path(program_files) / _WINDOWS_CURSOR_APP_BIN)
+    return tuple(dirs)
+
+
+def _cursor_candidate_dirs() -> tuple[Path, ...]:
+    """Install locations to try when ``cursor`` is not on PATH (read at call time)."""
+    home = Path.home()
+    if is_windows():
+        return _windows_cursor_candidate_dirs()
+    if is_macos():
+        return (
+            Path("/Applications") / _MACOS_CURSOR_APP_BIN,
+            home / "Applications" / _MACOS_CURSOR_APP_BIN,
+        )
+    return (
+        Path("/usr/share/cursor/bin"),
+        Path("/opt/Cursor/resources/app/bin"),
+        Path("/opt/cursor/resources/app/bin"),
+        home / ".local" / "bin",
+    )
 
 
 def find_cursor() -> str:
     """Locate the Cursor CLI binary."""
     if found := shutil.which("cursor"):
         return found
-    for candidate in _CURSOR_CANDIDATES:
-        if candidate.is_file():
-            return str(candidate)
+    if found := find_executable_in_dirs("cursor", _cursor_candidate_dirs()):
+        return found
     raise SystemExit(
         "Cursor CLI not found. Install it from Cursor (Shell Command: Install 'cursor' command) "
         "or add `cursor` to PATH.",
@@ -94,9 +116,10 @@ def run(
     use_proxy: bool = True,
     switch_provider: bool = False,
 ) -> int:
-    del config, port, endpoint, auth_binding, use_proxy, switch_provider
     """Launch Cursor with optional CLI args (e.g. a workspace path)."""
+    del config, port, endpoint, auth_binding, use_proxy, switch_provider
     cursor = find_cursor()
+    reject_cmd_shim_unsafe_args(cursor, agent_args, label="cursor")
     try:
         result = subprocess.run([cursor, *agent_args], check=False)
     except OSError as exc:

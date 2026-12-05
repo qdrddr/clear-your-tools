@@ -49,8 +49,8 @@ Each archive contains:
 | `cyt_indexer.h` | C header (also published standalone on the release) |
 | `cyt_indexer.dll.lib` | Windows import library (when applicable) |
 
-Verify with `SHA256SUMS` on the release page. On macOS, set `DYLD_LIBRARY_PATH` to the extract directory
-when running, or copy the dylib beside your binary.
+Verify with `SHA256SUMS` on the release page. See [Running programs](#running-programs) for how the
+program finds the shared library at run time.
 
 </details>
 
@@ -91,13 +91,23 @@ cmake --build sdk/c/build
 ctest --test-dir sdk/c/build --output-on-failure
 ```
 
-Consumer projects:
+Install, then use the package from consumer projects. The installed `CYTConfig.cmake` refers only to the
+install prefix (header in `include/cyt`, libraries in `lib/<triplet>`, and on Windows the DLL in `bin`), so the
+prefix can be moved or copied once the build tree is gone:
+
+```bash
+cmake --install sdk/c/build --prefix /opt/cyt
+```
 
 ```cmake
 find_package(CYT REQUIRED)
 add_executable(myapp main.c)
-target_link_libraries(myapp PRIVATE CYT::cyt_indexer)
+target_link_libraries(myapp PRIVATE CYT::cyt_indexer)          # shared (CYT_BUILD_SHARED, default ON)
+# target_link_libraries(myapp PRIVATE CYT::cyt_indexer_static) # static (configure with -DCYT_BUILD_STATIC=ON)
 ```
+
+`CYT::cyt_indexer_static` carries the system libraries the Rust static library needs (`m dl pthread` on Linux,
+`-framework Security pthread` on macOS, `kernel32 ntdll userenv ws2_32 dbghelp` on Windows).
 
 Or vendored:
 
@@ -119,7 +129,18 @@ gcc -std=c11 -o myapp main.c \
   -lcyt_indexer
 ```
 
-On macOS, set `DYLD_LIBRARY_PATH=target/$TRIPLET/release` when running, or copy the dylib beside the binary.
+## Running programs
+
+A program linked against the shared library must find it at run time:
+
+| Platform | Options |
+| --- | --- |
+| Linux | `LD_LIBRARY_PATH=target/$TRIPLET/release ./myapp`, or link with an rpath: `-Wl,-rpath,'$ORIGIN'` and copy `libcyt_indexer.so` beside the binary |
+| macOS | `DYLD_LIBRARY_PATH=target/$TRIPLET/release ./myapp`, or copy the dylib beside the binary and run `install_name_tool -id @loader_path/libcyt_indexer.dylib` on it before linking (the CMake examples instead run `install_name_tool -change <old> @loader_path/libcyt_indexer.dylib` on the binary after linking) |
+| Windows | Put `cyt_indexer.dll` next to the `.exe` (the CMake examples copy it) or in a directory on `PATH`. The DLL is built with MSVC and needs the Microsoft Visual C++ Redistributable |
+
+Linking the static library (`libcyt_indexer.a` / `cyt_indexer.lib`) avoids this, but you must add the system
+libraries listed under [CMake](#cmake-recommended).
 
 ## Header and memory rules
 
@@ -166,5 +187,8 @@ and other policy functions.
 
 ## Windows note
 
-`build-c-lib.sh` is a bash script — use Git Bash, WSL, or MSYS2 on Windows. CMake examples copy
-`cyt_indexer.dll` beside test binaries automatically.
+`build-c-lib.sh` is a bash script: on Windows run it from Git Bash or MSYS2 with the Windows Rust toolchain.
+WSL does not work, because its Linux `rustc` cannot produce `*-pc-windows-msvc` libraries. CMake looks for
+Git for Windows' `bash.exe` first and refuses `C:\Windows\System32\bash.exe` (the WSL launcher); pass
+`-DCYT_BASH=<path to bash.exe>` to choose another one. CMake examples copy `cyt_indexer.dll` beside test
+binaries automatically.

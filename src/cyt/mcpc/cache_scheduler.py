@@ -139,8 +139,11 @@ def _scheduler_loop(*, config: dict[str, Any], cache_key: _McpcCacheKey) -> None
     while not state.stop_event.is_set():
         now = time.monotonic()
 
+        # Skipped while a tools refresh runs: that refresh polls (and restarts) sessions
+        # itself, and two threads must not restart the same session at once.
         if (
             not state.session_in_progress
+            and not state.tools_in_progress
             and now - state.last_session_refresh_start >= session_interval
         ):
             state.last_session_refresh_start = now

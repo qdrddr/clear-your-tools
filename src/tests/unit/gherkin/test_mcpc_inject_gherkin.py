@@ -11,6 +11,14 @@ from cyt.tools.mcpc_inject import _cli_payload_from_input_schema, format_mcpc_ag
 from tests.support.injection_tier import stamp_tools_tier
 from tests.unit.gherkin.conftest import GherkinContext
 
+
+@pytest.fixture(autouse=True)
+def _posix_cli_recipe(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The scenarios pin the POSIX recipe; on Windows the session is quoted ('@ctx7').
+    monkeypatch.setattr("cyt.tools.mcpc_inject.is_windows", lambda: False)
+    monkeypatch.setattr("cyt.mcpc.shell_quote.is_windows", lambda: False)
+
+
 FEATURES = Path(__file__).resolve().parent / "features" / "mcpc_inject.feature"
 scenarios(str(FEATURES))
 

@@ -33,6 +33,20 @@ class RuntimeToolCache:
             if degraded_servers is not None:
                 self.degraded_servers = list(degraded_servers)
 
+    def replace_if_empty(
+        self,
+        tools: list[dict[str, Any]],
+        *,
+        search_index: dict[str, dict[str, Any]],
+    ) -> bool:
+        """Fill an empty cache; leave one a concurrent refresh already filled untouched."""
+        with self._lock:
+            if self.tools:
+                return False
+            self.tools = list(tools)
+            self.search_index = {key: dict(value) for key, value in search_index.items()}
+            return True
+
     def snapshot(self) -> list[dict[str, Any]]:
         with self._lock:
             return [dict(item) for item in self.tools]

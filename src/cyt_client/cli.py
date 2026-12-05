@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from cyt_client.agent import infer_harness_agent, looks_like_cursor_payload
+from cyt_client.compat import ensure_utf8_stdio
 from cyt_client.config import inject_via_for_agent, verify_only_mode
 from cyt_client.cursor import (
     format_cursor_continue,
@@ -76,7 +77,6 @@ from cyt_client.tool_gate import (
     extract_gated_tool_use_feedback,
     format_claude_deny,
     format_codex_deny,
-    format_codex_pre_tool_allow,
     format_cursor_deny,
     is_before_read_file_event,
     is_pre_tool_event,
@@ -105,13 +105,23 @@ def _parse_client_flags(argv: list[str] | None = None) -> tuple[bool, bool, bool
         help="Cursor rules file path (relative to workspace); default: .cursor/rules/cyt-injection.mdc",
     )
     args, _unknown = parser.parse_known_args(argv)
-    fresh = bool(args.fresh) or os.environ.get("CYT_CLI_FRESH_HOOK", "").strip().casefold() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }
-    return bool(args.verbose), bool(args.debug), fresh, args.rule
+    fresh = bool(args.fresh) or _env_flag("CYT_CLI_FRESH_HOOK")
+    # CYT_HOOK_DEBUG=1 is the documented alias of --debug (setup wizard, gate docs).
+    debug = bool(args.debug) or _env_flag("CYT_HOOK_DEBUG")
+    return bool(args.verbose), debug, fresh, args.rule
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().casefold() in {"1", "true", "yes", "on"}
+
+
+def _stderr_safe(text: str) -> str:
+    """Escape characters stderr's codec cannot carry (cp1252 on Windows) instead of failing."""
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+    try:
+        return text.encode(encoding, errors="backslashreplace").decode(encoding)
+    except (LookupError, UnicodeError):
+        return text.encode("ascii", errors="backslashreplace").decode("ascii")
 
 
 def _verbose_log(message: str) -> None:
@@ -391,7 +401,9 @@ def _handle_pre_tool(payload: dict, *, cursor_output: bool) -> None:
 
     intercept_stdout = handle_read_intercept(payload, post_hook_inject=post_hook_inject)
     if intercept_stdout is not None:
-        print(intercept_stdout, flush=True)
+        # Empty for Claude/Codex when there is nothing to deny or rewrite: stay silent.
+        if intercept_stdout:
+            print(intercept_stdout, flush=True)
         return
 
     validation = validate_pre_tool_call(payload)
@@ -408,31 +420,39 @@ def _handle_pre_tool(payload: dict, *, cursor_output: bool) -> None:
             notify_tool_used_feedback(payload, **feedback)
         if cursor_output or agent == "cursor":
             print(format_pre_tool_allow(), flush=True)
-            return
-        if agent == "codex":
-            print(format_codex_pre_tool_allow(), flush=True)
-            return
-        print(json.dumps({"hookSpecificOutput": {"permissionDecision": "allow"}}), flush=True)
+        # Claude Code / Codex: no output. An explicit "allow" would skip the user's own
+        # permission prompt (Claude) or is rejected without updatedInput (Codex).
         return
     try:
         persist_pre_tool_deny_exposure(payload, validation.exposure)
-    except OSError as exc:
-        _verbose_log(f"cyt-client: failed to persist pre-tool deny exposure: {exc}")
+    except Exception as exc:
+        # Best-effort bookkeeping: a failure here must never turn the deny into an allow.
+        _verbose_log(f"cyt-client: failed to persist pre-tool deny exposure: {exc!r}")
+    _emit_pre_tool_deny(payload, validation.reason, cursor_output=cursor_output)
+
+
+def _emit_pre_tool_deny(payload: dict, reason: str, *, cursor_output: bool) -> None:
+    """Print the deny in the agent's schema and exit 2 (always raises SystemExit)."""
     agent = infer_harness_agent(payload) or os.environ.get("CYT_LAUNCH_AGENT", "").strip()
-    reason = validation.reason
     tool_label = _pre_tool_name_from_payload(payload)
-    print(
-        f"cyt-client: preToolUse DENY tool={tool_label!r}: {reason.splitlines()[0]}",
-        file=sys.stderr,
-        flush=True,
-    )
     if cursor_output or agent == "cursor":
-        print(format_cursor_deny(reason), flush=True)
-        raise SystemExit(2)
-    if agent == "codex":
-        print(format_codex_deny(reason), flush=True)
-        raise SystemExit(2)
-    print(format_claude_deny(reason), flush=True)
+        stderr_reason = (reason.splitlines() or [""])[0]
+        stdout = format_cursor_deny(reason)
+    else:
+        # Exit 2 blocks the call and the agent reads stderr as the reason, so the full
+        # corrective text (available tools, correct definition) must be there too.
+        stderr_reason = reason
+        stdout = format_codex_deny(reason) if agent == "codex" else format_claude_deny(reason)
+    try:
+        print(
+            _stderr_safe(f"cyt-client: preToolUse DENY tool={tool_label!r}: {stderr_reason}"),
+            file=sys.stderr,
+            flush=True,
+        )
+    except (OSError, ValueError) as exc:
+        # A closed or legacy-codepage stderr (cp1252 console) must not undo the deny.
+        _verbose_log(f"cyt-client: failed to write pre-tool deny reason to stderr: {exc!r}")
+    print(stdout, flush=True)
     raise SystemExit(2)
 
 
@@ -764,6 +784,7 @@ def _run_hook(raw: bytes, payload: dict | None, *, cursor_output: bool) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     global _verbose, _debug, _fresh_hook
+    ensure_utf8_stdio()
     _verbose, _debug, _fresh_hook, rule_path = _parse_client_flags(argv)
 
     try:
@@ -792,9 +813,12 @@ def main(argv: list[str] | None = None) -> None:
         if payload is not None and (
             is_pre_tool_event(payload) or is_before_read_file_event(payload)
         ):
-            from cyt_client.cursor import format_pre_tool_allow
+            # Fail open, in the agent's own schema: Cursor needs an explicit allow, while
+            # Claude Code / Codex treat "no output" as "no objection".
+            if cursor_output or _effective_agent(payload) == "cursor":
+                from cyt_client.cursor import format_pre_tool_allow
 
-            print(format_pre_tool_allow(), flush=True)
+                print(format_pre_tool_allow(), flush=True)
         elif cursor_output:
             _emit_cursor_continue()
 

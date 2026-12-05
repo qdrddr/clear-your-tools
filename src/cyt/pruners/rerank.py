@@ -9,6 +9,7 @@ from litellm import rerank
 from cyt.common.token_usage import TIKTOKEN_CL100K, StageTokenUsage, empty_usage
 from cyt.config import (
     load_config,
+    pruning_stage_timeout_seconds,
     require_proxy_env,
     rerank_score_skills,
     reranker_minimum_tools,
@@ -147,6 +148,14 @@ def _rerank_single_bulk(
         "query": query,
         "documents": bulk_docs,
         "api_key": settings.api_key,
+        # litellm's own rerank default is 6000 s; a stalled provider must not pin
+        # a hook/proxy worker thread for that long.
+        "timeout": (
+            settings.timeout_seconds
+            if settings.timeout_seconds is not None
+            else pruning_stage_timeout_seconds({}, "rerank")
+        ),
+        "num_retries": 1,
     }
     if settings.base_url:
         rerank_kwargs["api_base"] = settings.base_url
@@ -386,6 +395,9 @@ def rerank_catalog_dict(
 
 
 def main() -> None:
+    from cyt.platform.compat import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="Rerank JSON items using DeepInfra and LiteLLM.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--json", help="Input JSON file path")

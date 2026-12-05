@@ -29,7 +29,7 @@ def _short_path(path: Path | str) -> str:
     try:
         home_resolved = home.resolve()
         rel = resolved.relative_to(home_resolved)
-        return f"~/{rel}" if str(rel) != "." else "~"
+        return f"~/{rel.as_posix()}" if str(rel) != "." else "~"
     except (OSError, ValueError):
         return expanded_text
 
@@ -54,7 +54,7 @@ def _path_display(
         try:
             ws = workspace_root.expanduser().resolve()
             rel = resolved.relative_to(ws)
-            return "." if str(rel) == "." else str(rel)
+            return "." if str(rel) == "." else rel.as_posix()
         except (OSError, ValueError):
             pass
     return _short_path(resolved)
@@ -269,6 +269,15 @@ def build_status_overview(
         "tier_state_db": _short_path(tier_state_db_path(scoped)),
     }
     if include_tools:
+        catalog_health_extras: dict[str, Any] = {
+            key: catalog_health[key]
+            for key in (
+                "catalog_age_seconds",
+                "composite_fingerprint_prefix",
+                "source_fingerprints",
+            )
+            if key in catalog_health
+        }
         troubleshooting.update(
             {
                 "catalog_user_global_only": not workspace_mcp_defs,
@@ -279,15 +288,7 @@ def build_status_overview(
                 "catalog_unscoped_tool_count": catalog_scope_counts.get("unknown", 0),
                 "tracked_catalog_tool_count": tools_block.get("tracked_catalog_tool_count"),
                 "db_tool_entities": db_tool_count,
-                **{
-                    key: catalog_health[key]
-                    for key in (
-                        "catalog_age_seconds",
-                        "composite_fingerprint_prefix",
-                        "source_fingerprints",
-                    )
-                    if key in catalog_health
-                },
+                **catalog_health_extras,
             },
         )
 

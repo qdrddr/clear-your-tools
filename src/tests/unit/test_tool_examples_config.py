@@ -18,7 +18,7 @@ def test_tool_examples_db_path_from_config(tmp_path: Path) -> None:
 def test_tool_examples_db_path_default() -> None:
     path = tool_examples_db_path({})
     assert path.endswith("tool_examples.db")
-    assert ".config/cyt" in path
+    assert ".config/cyt" in path.replace("\\", "/")
 
 
 def test_tool_examples_config_defaults() -> None:

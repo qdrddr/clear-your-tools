@@ -6,19 +6,31 @@ import copy
 import json
 import logging
 import shutil
-import subprocess
 import threading
 from typing import Any, cast
+
+from cyt.mcpc.launch import (
+    EXIT_NOT_FOUND,
+    EXIT_TIMEOUT,
+    EXIT_UNSAFE_ARGUMENT,
+    normalize_mcpc_executable,
+    resolve_mcpc_launch,
+    run_launch,
+    unsafe_cmd_shim_args,
+)
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 60.0
+_UNSAFE_ARGUMENT_DETAIL = "argument rejected: unsafe for cmd.exe batch shim"
 
 
 def mcpc_available(executable: str) -> bool:
-    """Return True when the configured executable resolves on PATH."""
-    text = str(executable or "").strip() or "mcpc"
-    return shutil.which(text) is not None
+    """Return True when the configured executable resolves on PATH.
+
+    Uses the same lookup as :func:`run_mcpc` (``~`` expansion, PATHEXT on Windows).
+    """
+    return shutil.which(normalize_mcpc_executable(executable)) is not None
 
 
 def _normalize_session_name(session_name: str) -> str:
@@ -60,7 +72,7 @@ def session_capabilities(
     name = _normalize_session_name(session_name)
     if not name:
         return None
-    exe = str(executable or "mcpc").strip() or "mcpc"
+    exe = normalize_mcpc_executable(executable)
     cache_key = (exe, name)
     with _capabilities_cache_lock:
         if cache_key in _capabilities_cache:
@@ -205,28 +217,39 @@ def run_mcpc(
     cwd: str | None = None,
     quiet: bool = False,
 ) -> tuple[int, str, str]:
-    """Run ``mcpc`` and return ``(exit_code, stdout, stderr)``."""
-    cmd = [str(executable or "mcpc").strip() or "mcpc", *args]
-    try:
-        completed = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=cwd,
-            check=False,
-        )
-    except FileNotFoundError:
+    """Run ``mcpc`` and return ``(exit_code, stdout, stderr)``.
+
+    The executable is resolved to an absolute path first (an npm ``mcpc.cmd`` shim is
+    replaced by ``node <script>`` so no ``cmd.exe`` parses the arguments), output is
+    decoded as UTF-8, and a timeout kills the process tree.
+    """
+    name = normalize_mcpc_executable(executable)
+    str_args = [str(arg) for arg in args]
+    launch = resolve_mcpc_launch(name)
+    if launch is None:
         if not quiet:
-            logger.warning("mcpc executable not found: %s", cmd[0])
-        return 127, "", f"executable not found: {cmd[0]}"
-    except subprocess.TimeoutExpired as exc:
-        stdout = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode()
-        stderr = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode()
+            logger.warning("mcpc executable not found: %s", name)
+        return EXIT_NOT_FOUND, "", f"executable not found: {name}"
+    if launch.via_cmd_shim and unsafe_cmd_shim_args(str_args):
+        # cmd.exe would re-parse these (BatBadBut); never hand them to a batch shim.
         if not quiet:
-            logger.warning("mcpc command timed out after %.0fs: %s", timeout, " ".join(cmd))
-        return 124, stdout, stderr or "timeout"
-    return completed.returncode, completed.stdout, completed.stderr
+            logger.warning(
+                "mcpc argument rejected: unsafe for the cmd.exe shim %s (install Node.js "
+                "on PATH or point pruning.tools.hook.mcpc.executable at a real executable)",
+                launch.argv[0],
+            )
+        return EXIT_UNSAFE_ARGUMENT, "", _UNSAFE_ARGUMENT_DETAIL
+    exit_code, stdout, stderr = run_launch(launch, str_args, timeout=timeout, cwd=cwd)
+    if not quiet:
+        if exit_code == EXIT_NOT_FOUND:
+            logger.warning("mcpc executable not found: %s", launch.argv[0])
+        elif exit_code == EXIT_TIMEOUT:
+            logger.warning(
+                "mcpc command timed out after %.0fs: %s",
+                timeout,
+                " ".join([name, *str_args[:6]]),
+            )
+    return exit_code, stdout, stderr
 
 
 def _log_mcpc_json_failure(
@@ -272,6 +295,7 @@ def run_mcpc_json(
         session = str(args[0]) if args else ""
         if (
             retry_on_disconnect
+            and detail != _UNSAFE_ARGUMENT_DETAIL
             and session.startswith("@")
             and (len(args) < 2 or str(args[-1]) != "restart")
             and _should_retry_session_command(

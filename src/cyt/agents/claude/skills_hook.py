@@ -5,7 +5,21 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, cast
 
-CLAUDE_SKILLS_DIR = Path("~/.claude/skills")
+from cyt_client.agent_home import relocate_agent_home_path
+
+_DEFAULT_CLAUDE_SKILLS_DIR = Path("~/.claude/skills")
+
+
+def claude_skills_dir() -> Path:
+    """Claude Code skills directory, under ``CLAUDE_CONFIG_DIR`` when that is set."""
+    return relocate_agent_home_path(_DEFAULT_CLAUDE_SKILLS_DIR) or _DEFAULT_CLAUDE_SKILLS_DIR
+
+
+def __getattr__(name: str) -> Path:
+    # ``CLAUDE_SKILLS_DIR`` is resolved on access so a later env change (or test) is honored.
+    if name == "CLAUDE_SKILLS_DIR":
+        return claude_skills_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _text_from_claude_content(content: object) -> str | None:

@@ -86,7 +86,7 @@ def test_resolve_hook_executable_falls_back_to_common_windows_locations(
     uv_path.write_text("", encoding="utf-8")
     monkeypatch.setattr("cyt_client.hook_executable.shutil.which", lambda _name: None)
     monkeypatch.setattr("cyt_client.hook_executable.Path.home", lambda: tmp_path)
-    assert resolve_hook_executable("uv") == str(uv_path.resolve())
+    assert resolve_hook_executable("uv") == str(uv_path)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only uv tool precedence")
@@ -105,7 +105,7 @@ def test_resolve_hook_executable_prefers_uv_tool_over_dev_venv(
         "cyt_client.hook_executable.shutil.which",
         lambda _name: str(dev_venv),
     )
-    assert resolve_hook_executable("cyt") == str(installed.resolve())
+    assert resolve_hook_executable("cyt") == str(installed)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only uv tool fallback")
@@ -113,13 +113,12 @@ def test_resolve_hook_executable_falls_back_to_uv_tools_scripts(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    local_app = tmp_path / "AppData" / "Local"
-    tool_script = (
-        local_app / "Roaming" / "uv" / "tools" / "clear-your-tools" / "Scripts" / "cyt-client.exe"
-    )
+    # uv keeps tool environments under %APPDATA% (AppData\Roaming).
+    app_data = tmp_path / "AppData" / "Roaming"
+    tool_script = app_data / "uv" / "tools" / "clear-your-tools" / "Scripts" / "cyt-client.exe"
     tool_script.parent.mkdir(parents=True)
     tool_script.write_text("", encoding="utf-8")
     monkeypatch.setattr("cyt_client.hook_executable.Path.home", lambda: tmp_path)
-    monkeypatch.setattr("cyt_client.hook_executable.os.environ", {"LOCALAPPDATA": str(local_app)})
+    monkeypatch.setattr("cyt_client.hook_executable.os.environ", {"APPDATA": str(app_data)})
     monkeypatch.setattr("cyt_client.hook_executable.shutil.which", lambda _name: None)
-    assert resolve_hook_executable("cyt-client") == str(tool_script.resolve())
+    assert resolve_hook_executable("cyt-client") == str(tool_script)

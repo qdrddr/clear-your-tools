@@ -30,7 +30,7 @@ def test_notify_permissions_changed_posts_to_hook(tmp_path: Path) -> None:
             "Resp",
             (),
             {
-                "getcode": lambda self: 200,
+                "status": 200,
                 "read": lambda self: b'{"status":"ok"}',
                 "__enter__": lambda self: self,
                 "__exit__": lambda *args: None,

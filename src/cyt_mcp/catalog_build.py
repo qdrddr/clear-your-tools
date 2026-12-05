@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 from collections.abc import Sequence
 from typing import Any, cast
 
@@ -14,6 +16,8 @@ from cyt_mcp.config import AggregatorConfig
 from cyt_mcp.runtime_cache import RuntimeToolCache
 from cyt_mcp.search import is_meta_tool, refresh_search_tool_schema
 from cyt_mcp.tool_identity import enrich_tool_identity, tool_name_allowed_for_servers
+
+logger = logging.getLogger(__name__)
 
 JsonScalar = str | int | float | bool | None
 type JsonValue = JsonScalar | list[JsonValue] | dict[str, JsonValue]
@@ -30,15 +34,16 @@ def json_safe_value(value: object) -> JsonValue:
     model_dump = getattr(value, "model_dump", None)
     if callable(model_dump):
         try:
-            dumped = model_dump(mode="json", exclude_none=True)
+            # by_alias: MCP SDK v2 models use snake_case fields with camelCase wire aliases.
+            dumped = model_dump(mode="json", exclude_none=True, by_alias=True)
         except TypeError:
-            dumped = model_dump(exclude_none=True)
+            dumped = model_dump(exclude_none=True, by_alias=True)
         return json_safe_value(dumped)
     return str(value)
 
 
 def mcp_tool_to_catalog_dict(mcp_tool: McpWireTool) -> dict[str, Any]:
-    schema_dict = dict(mcp_tool.inputSchema)
+    schema_dict = dict(mcp_tool.input_schema)
     entry: dict[str, Any] = {
         "name": str(mcp_tool.name),
         "inputSchema": schema_dict,
@@ -54,14 +59,14 @@ def mcp_tool_to_catalog_dict(mcp_tool: McpWireTool) -> dict[str, Any]:
 def mcp_tool_to_search_index_entry(mcp_tool: McpWireTool) -> dict[str, Any]:
     entry: dict[str, Any] = {
         "name": str(mcp_tool.name),
-        "inputSchema": dict(mcp_tool.inputSchema),
+        "inputSchema": dict(mcp_tool.input_schema),
     }
     if mcp_tool.description:
         entry["description"] = str(mcp_tool.description)
     title = getattr(mcp_tool, "title", None)
     if title:
         entry["title"] = str(title)
-    output_schema = getattr(mcp_tool, "outputSchema", None)
+    output_schema = mcp_tool.output_schema
     if output_schema is not None:
         entry["outputSchema"] = output_schema
     if mcp_tool.annotations is not None:
@@ -71,6 +76,18 @@ def mcp_tool_to_search_index_entry(mcp_tool: McpWireTool) -> dict[str, Any]:
     if mcp_tool.meta is not None:
         entry["meta"] = mcp_tool.meta
     return cast(dict[str, Any], json_safe_value(entry))
+
+
+def backend_wire_tool(tool: Tool) -> McpWireTool:
+    """Return *tool*'s MCP shape carrying only a title the backend actually declared.
+
+    fastmcp 4 fills a missing title with one derived from the (namespaced) name. Catalog
+    consumers fall back to the tool name themselves (session log, mcpc injection), so the
+    synthetic title would replace those names and add tokens to every catalog entry.
+    """
+    annotations = tool.annotations
+    title = tool.title or (annotations.title if annotations is not None else None) or None
+    return tool.to_mcp_tool(title=title)
 
 
 def build_catalog_from_tools(
@@ -84,7 +101,7 @@ def build_catalog_from_tools(
     deny_filter = deny_entries or ()
     server_keys = list(mcp_server_keys or [])
     for tool in tools:
-        mcp_tool = tool.to_mcp_tool()
+        mcp_tool = backend_wire_tool(tool)
         name = str(mcp_tool.name)
         if is_meta_tool(name):
             continue
@@ -306,8 +323,17 @@ def _catalog_tools_from_disk(config: AggregatorConfig) -> list[dict[str, Any]]:
     return []
 
 
-def hydrate_runtime_cache(cache: RuntimeToolCache, config: AggregatorConfig) -> bool:
-    """Warm runtime cache from registry/disk so list_tools works before live backend fetch."""
+def hydrate_runtime_cache(
+    cache: RuntimeToolCache,
+    config: AggregatorConfig,
+    *,
+    only_if_empty: bool = False,
+) -> bool:
+    """Warm runtime cache from registry/disk so list_tools works before live backend fetch.
+
+    Reads disk, so async callers run it in a worker thread with *only_if_empty*: a live
+    refresh that finished meanwhile must not be overwritten by the older disk copy.
+    """
     # Disk is written by this frontend instance; registry may hold stale/partial layers.
     disk_tools = _catalog_tools_from_disk(config)
     registry_tools = _catalog_tools_from_registry(config)
@@ -327,7 +353,11 @@ def hydrate_runtime_cache(cache: RuntimeToolCache, config: AggregatorConfig) -> 
     catalog_entries, search_index = _catalog_entries_from_dicts(tools, config)
     if not catalog_entries:
         return False
-    cache.replace(catalog_entries, search_index=search_index)
+    if only_if_empty:
+        if not cache.replace_if_empty(catalog_entries, search_index=search_index):
+            return True
+    else:
+        cache.replace(catalog_entries, search_index=search_index)
     refresh_search_tool_schema(cache)
     return True
 
@@ -357,6 +387,91 @@ def reapply_deny_overlays(cache: RuntimeToolCache, config: AggregatorConfig) -> 
     return True
 
 
+BACKEND_INIT_TIMEOUT_ENV = "CYT_MCP_BACKEND_INIT_TIMEOUT"
+BACKEND_LIST_TIMEOUT_ENV = "CYT_MCP_BACKEND_LIST_TIMEOUT"
+DEFAULT_BACKEND_INIT_TIMEOUT = 60.0
+DEFAULT_BACKEND_LIST_TIMEOUT = 180.0
+
+
+def _timeout_from_env(name: str, default: float) -> float | None:
+    """Seconds from *name*; ``0`` disables the timeout."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else None
+
+
+def _apply_backend_init_timeout() -> None:
+    """Bound each backend's connect handshake so one hung server cannot stall the refresh."""
+    import fastmcp
+
+    if fastmcp.settings.client_init_timeout is None:
+        fastmcp.settings.client_init_timeout = _timeout_from_env(
+            BACKEND_INIT_TIMEOUT_ENV,
+            DEFAULT_BACKEND_INIT_TIMEOUT,
+        )
+
+
+def _unavailable_backends(
+    config: AggregatorConfig | None,
+    catalog_entries: list[dict[str, Any]],
+    mount_failures: list[str],
+) -> list[str]:
+    """Configured backends that produced no tools in this refresh (failed, or need sign-in)."""
+    if config is None:
+        return sorted(set(mount_failures))
+    from cyt_mcp.oauth import auth_required_servers
+
+    listed = {str(entry.get("server_key") or "") for entry in catalog_entries}
+    missing = {str(name).strip() for name in config.mcp_servers} - listed
+    return sorted((missing | set(mount_failures) | set(auth_required_servers())) - {""})
+
+
+def _keep_last_known_tools(
+    cache: RuntimeToolCache,
+    catalog_entries: list[dict[str, Any]],
+    search_index: dict[str, dict[str, Any]],
+    unavailable: list[str],
+) -> None:
+    """Carry over cached tools of backends that are down, so they do not vanish."""
+    if not unavailable:
+        return
+    present = {str(entry.get("name") or "") for entry in catalog_entries}
+    previous_index = cache.search_index_snapshot()
+    for entry in cache.snapshot():
+        name = str(entry.get("name") or "")
+        if name in present or str(entry.get("server_key") or "") not in unavailable:
+            continue
+        catalog_entries.append(entry)
+        if name in previous_index:
+            search_index.setdefault(name, previous_index[name])
+
+
+async def _list_backend_tools(server: FastMCP) -> list[Tool] | None:
+    """List tools of every mounted backend; ``None`` when the overall deadline passes."""
+    backend_server = cast(Any, server)
+    _apply_backend_init_timeout()
+
+    async def _list() -> list[Tool]:
+        listed = backend_server._list_tools()
+        if asyncio.iscoroutine(listed) or asyncio.isfuture(listed):
+            return cast(list[Tool], await listed)
+        return cast(list[Tool], await asyncio.to_thread(listed))
+
+    try:
+        return await asyncio.wait_for(
+            _list(),
+            timeout=_timeout_from_env(BACKEND_LIST_TIMEOUT_ENV, DEFAULT_BACKEND_LIST_TIMEOUT),
+        )
+    except TimeoutError:
+        logger.warning("cyt-mcp: backend tool listing timed out; keeping the cached catalog")
+        return None
+
+
 async def refresh_catalog_cache(
     server: FastMCP,
     cache: RuntimeToolCache,
@@ -370,20 +485,19 @@ async def refresh_catalog_cache(
         _before = len(cache.snapshot())
         if _before > 0 and not force:
             return
+        mount_failures: list[str] = []
         if config is not None and config.mcp_servers:
             from cyt_mcp.backends import ensure_backend_servers_mounted
 
-            await asyncio.to_thread(ensure_backend_servers_mounted, server, config.mcp_servers)
+            mount_failures = await asyncio.to_thread(
+                ensure_backend_servers_mounted,
+                server,
+                config.mcp_servers,
+            )
 
-        backend_server = cast(Any, server)
-
-        async def _list_backend_tools() -> list[Tool]:
-            listed = backend_server._list_tools()
-            if asyncio.iscoroutine(listed) or asyncio.isfuture(listed):
-                return cast(list[Tool], await listed)
-            return cast(list[Tool], await asyncio.to_thread(listed))
-
-        backend_tools = await _list_backend_tools()
+        backend_tools = await _list_backend_tools(server)
+        if backend_tools is None:
+            return
         deny_entries = config.mcp_deny if config is not None else ()
         server_keys = (
             sorted(config.mcp_servers.keys(), key=len, reverse=True) if config is not None else []
@@ -398,13 +512,18 @@ async def refresh_catalog_cache(
             catalog_entries = [
                 enrich_tool_identity(entry, server_keys) for entry in catalog_entries
             ]
+        unavailable = _unavailable_backends(config, catalog_entries, mount_failures)
+        _keep_last_known_tools(cache, catalog_entries, search_index, unavailable)
+        if unavailable:
+            logger.warning("cyt-mcp: backends unavailable this refresh: %s", ", ".join(unavailable))
         if not catalog_entries and _before > 0:
+            cache.replace(cache.snapshot(), degraded_servers=unavailable)
             return
-        cache.replace(catalog_entries, search_index=search_index)
+        cache.replace(catalog_entries, search_index=search_index, degraded_servers=unavailable)
         refresh_search_tool_schema(cache)
         if config is not None:
-            persist_runtime_cache_to_disk(cache, config)
-        if config is not None:
+            # Reads, hashes and rewrites the disk catalog: keep it off the event loop.
+            await asyncio.to_thread(persist_runtime_cache_to_disk, cache, config)
             from cyt_mcp.hook_daemon_push import schedule_catalog_push
 
             schedule_catalog_push(cache, config, skip_push=skip_push)

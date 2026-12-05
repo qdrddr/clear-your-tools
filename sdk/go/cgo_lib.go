@@ -8,8 +8,11 @@ package cytindexer
 #cgo linux,arm64 LDFLAGS: -L${SRCDIR}/native/aarch64-unknown-linux-gnu -L${SRCDIR}/../../target/aarch64-unknown-linux-gnu/release -lcyt_indexer -lm -ldl -pthread
 #cgo darwin,amd64 LDFLAGS: -L${SRCDIR}/native/x86_64-apple-darwin -L${SRCDIR}/../../target/x86_64-apple-darwin/release -lcyt_indexer -framework Security -lpthread
 #cgo darwin,arm64 LDFLAGS: -L${SRCDIR}/native/aarch64-apple-darwin -L${SRCDIR}/../../target/aarch64-apple-darwin/release -lcyt_indexer -framework Security -lpthread
-#cgo windows,amd64 LDFLAGS: -L${SRCDIR}/native/x86_64-pc-windows-msvc -L${SRCDIR}/../../target/x86_64-pc-windows-msvc/release -lcyt_indexer
-#cgo windows,arm64 LDFLAGS: -L${SRCDIR}/native/aarch64-pc-windows-msvc -L${SRCDIR}/../../target/aarch64-pc-windows-msvc/release -lcyt_indexer
+// Windows links only native/<triplet>: cyt-native-ensure puts the MinGW import
+// library libcyt_indexer.a there, while the Cargo target dir holds the MSVC
+// cyt_indexer.lib that cgo's MinGW linker would fall back to and cannot link.
+#cgo windows,amd64 LDFLAGS: -L${SRCDIR}/native/x86_64-pc-windows-msvc -lcyt_indexer
+#cgo windows,arm64 LDFLAGS: -L${SRCDIR}/native/aarch64-pc-windows-msvc -lcyt_indexer
 #ifdef index
 #undef index
 #endif
@@ -21,10 +24,21 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"unsafe"
 )
 
 const ok = 0
+
+// pinThread keeps the calling goroutine on its current OS thread until the
+// returned function runs. The native library stores its last error in
+// thread-local storage, so a failing cyt_* call and the cyt_get_last_error read
+// that follows must not be split across threads by the Go scheduler. Use as
+// `defer pinThread()()` at the top of every wrapper that calls lastError.
+func pinThread() func() {
+	runtime.LockOSThread()
+	return runtime.UnlockOSThread
+}
 
 type catalogBuilderHandle struct {
 	h *C.CYT_CytCatalogBuilder
@@ -75,6 +89,7 @@ func fmtBoolQuery(name string, code C.int) (bool, error) {
 }
 
 func cgoBoolFromOutInt(name string, fn func(out *C.int) C.int) (bool, error) {
+	defer pinThread()()
 	var out C.int
 	if fn(&out) != ok {
 		return false, lastError()
@@ -95,6 +110,7 @@ func cgoGetLastError() string {
 }
 
 func cgoGetVersion() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_get_version(&out) != ok {
 		return "", lastError()
@@ -103,6 +119,7 @@ func cgoGetVersion() (string, error) {
 }
 
 func cgoCatalogToolCount(dataJSON string) (int64, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	count := C.cyt_catalog_tool_count(cData)
@@ -113,6 +130,7 @@ func cgoCatalogToolCount(dataJSON string) (int64, error) {
 }
 
 func cgoBuildCatalogIndex(toolsJSON, enumsJSON string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	cEnums := cString(enumsJSON)
@@ -125,6 +143,7 @@ func cgoBuildCatalogIndex(toolsJSON, enumsJSON string) (string, error) {
 }
 
 func cgoAnthropicToolsToCatalogEntries(toolsJSON string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	var out *C.char
@@ -135,6 +154,7 @@ func cgoAnthropicToolsToCatalogEntries(toolsJSON string) (string, error) {
 }
 
 func cgoBuildCatalogFromTools(toolsJSON string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	var out *C.char
@@ -145,6 +165,7 @@ func cgoBuildCatalogFromTools(toolsJSON string) (string, error) {
 }
 
 func cgoPrepareToolEntry(serverName, name, description, inputSchemaJSON string) (string, error) {
+	defer pinThread()()
 	cServer := cString(serverName)
 	defer freeCString(cServer)
 	cName := cString(name)
@@ -161,6 +182,7 @@ func cgoPrepareToolEntry(serverName, name, description, inputSchemaJSON string) 
 }
 
 func cgoAnthropicToolToCatalogEntry(toolJSON string) (string, error) {
+	defer pinThread()()
 	cTool := cString(toolJSON)
 	defer freeCString(cTool)
 	var out *C.char
@@ -171,6 +193,7 @@ func cgoAnthropicToolToCatalogEntry(toolJSON string) (string, error) {
 }
 
 func cgoTruncateDescription(description string, maxTokens uint64) (string, error) {
+	defer pinThread()()
 	cDesc := cString(description)
 	defer freeCString(cDesc)
 	tokens, err := truncateMaxTokensArg(maxTokens)
@@ -185,6 +208,7 @@ func cgoTruncateDescription(description string, maxTokens uint64) (string, error
 }
 
 func cgoCountTokens(text string) (int64, error) {
+	defer pinThread()()
 	cText := cString(text)
 	defer freeCString(cText)
 	count := C.cyt_count_tokens(cText)
@@ -195,6 +219,7 @@ func cgoCountTokens(text string) (int64, error) {
 }
 
 func cgoCountJsonTokens(jsonStr string) (int64, error) {
+	defer pinThread()()
 	cJSON := cString(jsonStr)
 	defer freeCString(cJSON)
 	count := C.cyt_count_json_tokens(cJSON)
@@ -205,6 +230,7 @@ func cgoCountJsonTokens(jsonStr string) (int64, error) {
 }
 
 func cgoConfigureTokenizerDefaults(configJSON string) error {
+	defer pinThread()()
 	var cCfg *C.char
 	if configJSON != "" {
 		cCfg = cString(configJSON)
@@ -217,6 +243,7 @@ func cgoConfigureTokenizerDefaults(configJSON string) error {
 }
 
 func cgoConfigureBm25Defaults(configJSON string) error {
+	defer pinThread()()
 	var cCfg *C.char
 	if configJSON != "" {
 		cCfg = cString(configJSON)
@@ -229,6 +256,7 @@ func cgoConfigureBm25Defaults(configJSON string) error {
 }
 
 func cgoBm25CatalogFingerprint(dataJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	var out *C.char
@@ -239,6 +267,7 @@ func cgoBm25CatalogFingerprint(dataJSON string) (string, error) {
 }
 
 func cgoBm25ScoreCatalog(dataJSON, query, optionsJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cQuery := cString(query)
@@ -256,6 +285,7 @@ func cgoBm25ScoreCatalog(dataJSON, query, optionsJSON string) (string, error) {
 }
 
 func cgoBm25FrontmatterGate(entriesJSON, query string, upperLimit float64) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cQuery := cString(query)
@@ -268,6 +298,7 @@ func cgoBm25FrontmatterGate(entriesJSON, query string, upperLimit float64) (stri
 }
 
 func cgoBm25SearchSkillChunks(entriesJSON, query string, threshold float64, excludedJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cQuery := cString(query)
@@ -289,6 +320,7 @@ func cgoExpSimilarity(raw float64) float64 {
 }
 
 func cgoBatchReconstructSkillMatches(groupsJSON string) (string, error) {
+	defer pinThread()()
 	cGroups := cString(groupsJSON)
 	defer freeCString(cGroups)
 	var out *C.char
@@ -299,6 +331,7 @@ func cgoBatchReconstructSkillMatches(groupsJSON string) (string, error) {
 }
 
 func cgoGreedySelectSkillItems(survivorsJSON, itemKind string, maxTokens int64) (string, error) {
+	defer pinThread()()
 	cSurvivors := cString(survivorsJSON)
 	defer freeCString(cSurvivors)
 	cKind := cString(itemKind)
@@ -311,6 +344,7 @@ func cgoGreedySelectSkillItems(survivorsJSON, itemKind string, maxTokens int64) 
 }
 
 func cgoWriteCatalogIndex(indexJSON, outputDir string, prune bool) error {
+	defer pinThread()()
 	cIndex := cString(indexJSON)
 	defer freeCString(cIndex)
 	cDir := cString(outputDir)
@@ -326,6 +360,7 @@ func cgoWriteCatalogIndex(indexJSON, outputDir string, prune bool) error {
 }
 
 func cgoCatalogIndexToCatalogDict(indexJSON, catalogPrefix string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexJSON)
 	defer freeCString(cIndex)
 	cPrefix := cString(catalogPrefix)
@@ -338,6 +373,7 @@ func cgoCatalogIndexToCatalogDict(indexJSON, catalogPrefix string) (string, erro
 }
 
 func cgoCatalogIndexToolSchemaMetadata(indexJSON string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexJSON)
 	defer freeCString(cIndex)
 	var out *C.char
@@ -348,6 +384,7 @@ func cgoCatalogIndexToolSchemaMetadata(indexJSON string) (string, error) {
 }
 
 func cgoCatalogBuilderNew(memoryOnly bool, outputDir string) (catalogBuilderHandle, error) {
+	defer pinThread()()
 	cDir := cString(outputDir)
 	defer freeCString(cDir)
 	mem := C.int(0)
@@ -368,6 +405,7 @@ func cgoCatalogBuilderFree(h catalogBuilderHandle) {
 }
 
 func cgoCatalogBuilderAddTool(h catalogBuilderHandle, entryJSON string) error {
+	defer pinThread()()
 	cEntry := cString(entryJSON)
 	defer freeCString(cEntry)
 	if C.cyt_catalog_builder_add_tool(h.h, cEntry) != ok {
@@ -377,6 +415,7 @@ func cgoCatalogBuilderAddTool(h catalogBuilderHandle, entryJSON string) error {
 }
 
 func cgoCatalogBuilderGetToolInfo(h catalogBuilderHandle, serverName, toolName string) (string, error) {
+	defer pinThread()()
 	cServer := cString(serverName)
 	defer freeCString(cServer)
 	cTool := cString(toolName)
@@ -389,6 +428,7 @@ func cgoCatalogBuilderGetToolInfo(h catalogBuilderHandle, serverName, toolName s
 }
 
 func cgoCatalogBuilderBuildIndex(h catalogBuilderHandle) (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_catalog_builder_build_index(h.h, &out) != ok {
 		return "", lastError()
@@ -397,6 +437,7 @@ func cgoCatalogBuilderBuildIndex(h catalogBuilderHandle) (string, error) {
 }
 
 func cgoCatalogBuilderWriteCatalog(h catalogBuilderHandle) (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_catalog_builder_write_catalog(h.h, &out) != ok {
 		return "", lastError()
@@ -405,6 +446,7 @@ func cgoCatalogBuilderWriteCatalog(h catalogBuilderHandle) (string, error) {
 }
 
 func cgoCatalogBuilderToCatalogDict(h catalogBuilderHandle, catalogPrefix string) (string, error) {
+	defer pinThread()()
 	cPrefix := cString(catalogPrefix)
 	defer freeCString(cPrefix)
 	var out *C.char
@@ -415,6 +457,7 @@ func cgoCatalogBuilderToCatalogDict(h catalogBuilderHandle, catalogPrefix string
 }
 
 func cgoDecomposedCatalogNew() (decomposedCatalogHandle, error) {
+	defer pinThread()()
 	var handle *C.CYT_CytDecomposedCatalog
 	if C.cyt_decomposed_catalog_new(&handle) != ok {
 		return decomposedCatalogHandle{}, lastError()
@@ -423,6 +466,7 @@ func cgoDecomposedCatalogNew() (decomposedCatalogHandle, error) {
 }
 
 func cgoDecomposedCatalogFromCatalogIndex(indexJSON string) (decomposedCatalogHandle, error) {
+	defer pinThread()()
 	cIndex := cString(indexJSON)
 	defer freeCString(cIndex)
 	var handle *C.CYT_CytDecomposedCatalog
@@ -433,6 +477,7 @@ func cgoDecomposedCatalogFromCatalogIndex(indexJSON string) (decomposedCatalogHa
 }
 
 func cgoDecomposedCatalogFromCatalogDict(dataJSON string) (decomposedCatalogHandle, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	var handle *C.CYT_CytDecomposedCatalog
@@ -449,12 +494,14 @@ func cgoDecomposedCatalogFree(h decomposedCatalogHandle) {
 }
 
 func cgoDecomposedCatalogHasJSON(h decomposedCatalogHandle, key string) (bool, error) {
+	defer pinThread()()
 	cKey := cString(key)
 	defer freeCString(cKey)
 	return fmtBoolQuery("HasJSON", C.cyt_decomposed_catalog_has_json(h.h, cKey))
 }
 
 func cgoDecomposedCatalogGetJSON(h decomposedCatalogHandle, key string) (string, error) {
+	defer pinThread()()
 	cKey := cString(key)
 	defer freeCString(cKey)
 	var out *C.char
@@ -465,6 +512,7 @@ func cgoDecomposedCatalogGetJSON(h decomposedCatalogHandle, key string) (string,
 }
 
 func cgoLoadCatalog(dirPath string) (string, error) {
+	defer pinThread()()
 	cDir := cString(dirPath)
 	defer freeCString(cDir)
 	var out *C.char
@@ -475,6 +523,7 @@ func cgoLoadCatalog(dirPath string) (string, error) {
 }
 
 func cgoRetrieveTools(dataJSON string, catalog decomposedCatalogHandle, catalogIndexJSON string, applyDecomposedScoreFilter bool, preserveValuesJSON, ctxJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cIndex := cString(catalogIndexJSON)
@@ -495,6 +544,7 @@ func cgoRetrieveTools(dataJSON string, catalog decomposedCatalogHandle, catalogI
 }
 
 func cgoRetrieveCore(dataJSON, storeJSON, survivorJSON string, applyDecomposedScoreFilter bool, policyOptionsJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cStore := cString(storeJSON)
@@ -515,6 +565,7 @@ func cgoRetrieveCore(dataJSON, storeJSON, survivorJSON string, applyDecomposedSc
 }
 
 func cgoChunkSurvivorKey(itemJSON, section string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	cSection := cString(section)
@@ -527,6 +578,7 @@ func cgoChunkSurvivorKey(itemJSON, section string) (string, error) {
 }
 
 func cgoRemovedChunks(fullCatalogJSON, survivingJSON string, applyDecomposedScoreFilter bool) (string, error) {
+	defer pinThread()()
 	cFull := cString(fullCatalogJSON)
 	defer freeCString(cFull)
 	cSurviving := cString(survivingJSON)
@@ -543,6 +595,7 @@ func cgoRemovedChunks(fullCatalogJSON, survivingJSON string, applyDecomposedScor
 }
 
 func cgoRetrieveCatalogToolCount(dataJSON string) (int64, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	count := C.cyt_retrieve_catalog_tool_count(cData)
@@ -553,6 +606,7 @@ func cgoRetrieveCatalogToolCount(dataJSON string) (int64, error) {
 }
 
 func cgoResolveBuildCatalog(catalogJSON, survivorJSON string) (string, error) {
+	defer pinThread()()
 	cCatalog := cString(catalogJSON)
 	defer freeCString(cCatalog)
 	cSurvivor := cString(survivorJSON)
@@ -565,6 +619,7 @@ func cgoResolveBuildCatalog(catalogJSON, survivorJSON string) (string, error) {
 }
 
 func cgoCollectEnums(schemaJSON string) (string, error) {
+	defer pinThread()()
 	cSchema := cString(schemaJSON)
 	defer freeCString(cSchema)
 	var out *C.char
@@ -575,6 +630,7 @@ func cgoCollectEnums(schemaJSON string) (string, error) {
 }
 
 func cgoToDecomposedKey(filePath string) (string, error) {
+	defer pinThread()()
 	cPath := cString(filePath)
 	defer freeCString(cPath)
 	var out *C.char
@@ -585,6 +641,7 @@ func cgoToDecomposedKey(filePath string) (string, error) {
 }
 
 func cgoToolIDFromDecomposedRel(relPath string) (string, error) {
+	defer pinThread()()
 	cPath := cString(relPath)
 	defer freeCString(cPath)
 	var out *C.char
@@ -595,6 +652,7 @@ func cgoToolIDFromDecomposedRel(relPath string) (string, error) {
 }
 
 func cgoGetRootToolKey(filePath string) (string, error) {
+	defer pinThread()()
 	cPath := cString(filePath)
 	defer freeCString(cPath)
 	var out *C.char
@@ -605,6 +663,7 @@ func cgoGetRootToolKey(filePath string) (string, error) {
 }
 
 func cgoConfigureRuntimeDefaults(decomposedScore, enumScore, rerankScore float64, emptyOptionalFallbackK uint64, defaultSystemPolicy, defaultMcpPolicy string) error {
+	defer pinThread()()
 	cSystem := cString(defaultSystemPolicy)
 	defer freeCString(cSystem)
 	cMcp := cString(defaultMcpPolicy)
@@ -639,6 +698,7 @@ func cgoRuntimeEmptyOptionalFallbackK() uint64 {
 }
 
 func cgoRuntimeDefaultSystemPolicy() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_runtime_default_system_policy(&out) != ok {
 		return "", lastError()
@@ -647,6 +707,7 @@ func cgoRuntimeDefaultSystemPolicy() (string, error) {
 }
 
 func cgoRuntimeDefaultMcpPolicy() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_runtime_default_mcp_policy(&out) != ok {
 		return "", lastError()
@@ -655,6 +716,7 @@ func cgoRuntimeDefaultMcpPolicy() (string, error) {
 }
 
 func cgoToolPolicies() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_tool_policies(&out) != ok {
 		return "", lastError()
@@ -663,6 +725,7 @@ func cgoToolPolicies() (string, error) {
 }
 
 func cgoPolicyContextFromValues(configJSON string) (string, error) {
+	defer pinThread()()
 	cCfg := cString(configJSON)
 	defer freeCString(cCfg)
 	var out *C.char
@@ -673,6 +736,7 @@ func cgoPolicyContextFromValues(configJSON string) (string, error) {
 }
 
 func cgoEffectivePolicy(ctxJSON, toolID string) (string, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cTool := cString(toolID)
@@ -685,6 +749,7 @@ func cgoEffectivePolicy(ctxJSON, toolID string) (string, error) {
 }
 
 func cgoBatchToolPassThrough(ctxJSON, toolIDsJSON string) (string, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cIDs := cString(toolIDsJSON)
@@ -699,6 +764,7 @@ func cgoBatchToolPassThrough(ctxJSON, toolIDsJSON string) (string, error) {
 func cgoPruneCatalogBm25AndRetrieve(
 	catalogJSON, buildCatalogJSON, catalogIndexJSON, query, scoringCtxJSON, outputCtxJSON, optionsJSON string,
 ) (string, error) {
+	defer pinThread()()
 	cCatalog := cString(catalogJSON)
 	defer freeCString(cCatalog)
 	cBuild := cString(buildCatalogJSON)
@@ -730,6 +796,7 @@ func cgoRecomposeAndRetrieveTools(
 	postRerankJSON, postRerankScoredJSON, pinnedJSON string,
 	pipelineJSON, scoringCtxJSON, outputCtxJSON string,
 ) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cBuild := cString(buildCatalogJSON)
@@ -767,6 +834,7 @@ func cgoRecomposeAndRetrieveTools(
 }
 
 func cgoClassifyAndCountCatalog(catalogJSON, toolsJSON string) (string, error) {
+	defer pinThread()()
 	cCatalog := cString(catalogJSON)
 	defer freeCString(cCatalog)
 	var cTools *C.char
@@ -782,6 +850,7 @@ func cgoClassifyAndCountCatalog(catalogJSON, toolsJSON string) (string, error) {
 }
 
 func cgoSearchSkillsAndSelect(entriesJSON, query, optionsJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cQuery := cString(query)
@@ -799,6 +868,7 @@ func cgoSearchSkillsAndSelect(entriesJSON, query, optionsJSON string) (string, e
 }
 
 func cgoBuildSkillNodeCatalog(entriesJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	var out *C.char
@@ -811,6 +881,7 @@ func cgoBuildSkillNodeCatalog(entriesJSON string) (string, error) {
 func cgoCoordinateBm25Prune(
 	skillsEntriesJSON, catalogJSON, buildCatalogJSON, catalogIndexJSON, query, scoringCtxJSON, outputCtxJSON, optionsJSON string,
 ) (string, error) {
+	defer pinThread()()
 	cSkills := cString(skillsEntriesJSON)
 	defer freeCString(cSkills)
 	cCatalog := cString(catalogJSON)
@@ -840,6 +911,7 @@ func cgoCoordinateBm25Prune(
 }
 
 func cgoPartitionCatalog(dataJSON, ctxJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cCtx := cString(ctxJSON)
@@ -852,6 +924,7 @@ func cgoPartitionCatalog(dataJSON, ctxJSON string) (string, error) {
 }
 
 func cgoMergeCatalog(processedJSON, pinnedJSON string) (string, error) {
+	defer pinThread()()
 	cProcessed := cString(processedJSON)
 	defer freeCString(cProcessed)
 	cPinned := cString(pinnedJSON)
@@ -864,6 +937,7 @@ func cgoMergeCatalog(processedJSON, pinnedJSON string) (string, error) {
 }
 
 func cgoCatalogNeedsPartition(dataJSON, ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cCtx := cString(ctxJSON)
@@ -872,6 +946,7 @@ func cgoCatalogNeedsPartition(dataJSON, ctxJSON string) (bool, error) {
 }
 
 func cgoCatalogNeedsPrunedRecompose(dataJSON, ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cCtx := cString(ctxJSON)
@@ -880,6 +955,7 @@ func cgoCatalogNeedsPrunedRecompose(dataJSON, ctxJSON string) (bool, error) {
 }
 
 func cgoRequestPassThrough(ctxJSON, toolsJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cTools := cString(toolsJSON)
@@ -888,6 +964,7 @@ func cgoRequestPassThrough(ctxJSON, toolsJSON string) (bool, error) {
 }
 
 func cgoFilterRecomposeJSONEntries(jsonListJSON, ctxJSON string, rerankScore float64, useDefaultRerankScore bool, llmSelectedPathsJSON string) (string, error) {
+	defer pinThread()()
 	cList := cString(jsonListJSON)
 	defer freeCString(cList)
 	cCtx := cString(ctxJSON)
@@ -906,6 +983,7 @@ func cgoFilterRecomposeJSONEntries(jsonListJSON, ctxJSON string, rerankScore flo
 }
 
 func cgoMitigateEmptyOptionalProperties(entriesJSON, catalogIndexJSON, ctxJSON, postRerankScoredJSON, pipelineJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cIndex := cString(catalogIndexJSON)
@@ -924,6 +1002,7 @@ func cgoMitigateEmptyOptionalProperties(entriesJSON, catalogIndexJSON, ctxJSON, 
 }
 
 func cgoEnsureRootJSONForSurvivingTools(entriesJSON, buildCatalogJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cBuild := cString(buildCatalogJSON)
@@ -936,6 +1015,7 @@ func cgoEnsureRootJSONForSurvivingTools(entriesJSON, buildCatalogJSON string) (s
 }
 
 func cgoJSONEntriesForRecompose(dataJSON, pinnedJSON, buildCatalogJSON, postRerankScoredJSON, ctxJSON, catalogIndexJSON, pipelineJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	cPinned := cString(pinnedJSON)
@@ -958,6 +1038,7 @@ func cgoJSONEntriesForRecompose(dataJSON, pinnedJSON, buildCatalogJSON, postRera
 }
 
 func cgoAppendDescriptionReinstateEntries(entriesJSON, buildCatalogJSON, catalogIndexJSON, ctxJSON string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cBuild := cString(buildCatalogJSON)
@@ -974,12 +1055,14 @@ func cgoAppendDescriptionReinstateEntries(entriesJSON, buildCatalogJSON, catalog
 }
 
 func cgoIsDescriptionPolicy(policy string) (bool, error) {
+	defer pinThread()()
 	cPolicy := cString(policy)
 	defer freeCString(cPolicy)
 	return fmtBoolQuery("IsDescriptionPolicy", C.cyt_is_description_policy(cPolicy))
 }
 
 func cgoScoringPolicy(policy string) (string, error) {
+	defer pinThread()()
 	cPolicy := cString(policy)
 	defer freeCString(cPolicy)
 	var out *C.char
@@ -990,6 +1073,7 @@ func cgoScoringPolicy(policy string) (string, error) {
 }
 
 func cgoDropRecomposedToolsWithEmptyProperties(toolsJSON, catalogIndexJSON, ctxJSON string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	cIndex := cString(catalogIndexJSON)
@@ -1004,6 +1088,7 @@ func cgoDropRecomposedToolsWithEmptyProperties(toolsJSON, catalogIndexJSON, ctxJ
 }
 
 func cgoRootToolIDFromChunk(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1014,6 +1099,7 @@ func cgoRootToolIDFromChunk(itemJSON string) (string, error) {
 }
 
 func cgoChunkToolID(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1024,18 +1110,21 @@ func cgoChunkToolID(itemJSON string) (string, error) {
 }
 
 func cgoIsNonSystemToolID(toolID string) (bool, error) {
+	defer pinThread()()
 	cID := cString(toolID)
 	defer freeCString(cID)
 	return fmtBoolQuery("IsNonSystemToolID", C.cyt_is_non_system_tool_id(cID))
 }
 
 func cgoIsSystemToolID(toolID string) (bool, error) {
+	defer pinThread()()
 	cID := cString(toolID)
 	defer freeCString(cID)
 	return fmtBoolQuery("IsSystemToolID", C.cyt_is_system_tool_id(cID))
 }
 
 func cgoMergeToolsPreservingOrder(originalJSON, prunedByNameJSON, stashedByNameJSON string) (string, error) {
+	defer pinThread()()
 	cOrig := cString(originalJSON)
 	defer freeCString(cOrig)
 	cPruned := cString(prunedByNameJSON)
@@ -1050,6 +1139,7 @@ func cgoMergeToolsPreservingOrder(originalJSON, prunedByNameJSON, stashedByNameJ
 }
 
 func cgoSplitAnthropicTools(toolsJSON string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	var out *C.char
@@ -1060,6 +1150,7 @@ func cgoSplitAnthropicTools(toolsJSON string) (string, error) {
 }
 
 func cgoEntriesForPolicy(ctxJSON, allEntriesJSON string) (string, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cEntries := cString(allEntriesJSON)
@@ -1072,6 +1163,7 @@ func cgoEntriesForPolicy(ctxJSON, allEntriesJSON string) (string, error) {
 }
 
 func cgoToolsForCatalog(ctxJSON, toolsJSON string) (string, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cTools := cString(toolsJSON)
@@ -1084,6 +1176,7 @@ func cgoToolsForCatalog(ctxJSON, toolsJSON string) (string, error) {
 }
 
 func cgoSystemRequiredEnumValues(dataJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	var out *C.char
@@ -1094,6 +1187,7 @@ func cgoSystemRequiredEnumValues(dataJSON string) (string, error) {
 }
 
 func cgoMcpRequiredEnumValues(dataJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	var out *C.char
@@ -1104,6 +1198,7 @@ func cgoMcpRequiredEnumValues(dataJSON string) (string, error) {
 }
 
 func cgoRequiredEnumValuesByTool(dataJSON string) (string, error) {
+	defer pinThread()()
 	cData := cString(dataJSON)
 	defer freeCString(cData)
 	var out *C.char
@@ -1130,18 +1225,21 @@ func cgoOptionalLeafSurvivedRerank(itemJSON, ctxJSON string, rerankScore float64
 }
 
 func cgoAnthropicToolIsSystem(toolJSON string) (bool, error) {
+	defer pinThread()()
 	cTool := cString(toolJSON)
 	defer freeCString(cTool)
 	return fmtBoolQuery("AnthropicToolIsSystem", C.cyt_anthropic_tool_is_system(cTool))
 }
 
 func cgoAnthropicToolIsMcp(toolJSON string) (bool, error) {
+	defer pinThread()()
 	cTool := cString(toolJSON)
 	defer freeCString(cTool)
 	return fmtBoolQuery("AnthropicToolIsMcp", C.cyt_anthropic_tool_is_mcp(cTool))
 }
 
 func cgoDirectRootOptionalChunksForTool(itemsJSON, toolID string) (string, error) {
+	defer pinThread()()
 	cItems := cString(itemsJSON)
 	defer freeCString(cItems)
 	cTool := cString(toolID)
@@ -1174,6 +1272,7 @@ func cgoToolIDHadEmptyOriginalRootProperties(catalogIndexJSON, toolID string) (b
 }
 
 func cgoExtractDocumentText(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1184,6 +1283,7 @@ func cgoExtractDocumentText(itemJSON string) (string, error) {
 }
 
 func cgoExtractLevelInfo(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1194,6 +1294,7 @@ func cgoExtractLevelInfo(itemJSON string) (string, error) {
 }
 
 func cgoExtractJSONCatalogDocument(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1204,6 +1305,7 @@ func cgoExtractJSONCatalogDocument(itemJSON string) (string, error) {
 }
 
 func cgoExtractMdCatalogDocument(itemJSON string) (string, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	var out *C.char
@@ -1214,6 +1316,7 @@ func cgoExtractMdCatalogDocument(itemJSON string) (string, error) {
 }
 
 func cgoBm25CohesionDefaultConfig() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_bm25_cohesion_default_config(&out) != ok {
 		return "", lastError()
@@ -1222,6 +1325,7 @@ func cgoBm25CohesionDefaultConfig() (string, error) {
 }
 
 func cgoBm25CohesionChunk(text, configJSON string) (string, error) {
+	defer pinThread()()
 	cText := cString(text)
 	defer freeCString(cText)
 	cCfg := cString(configJSON)
@@ -1234,6 +1338,7 @@ func cgoBm25CohesionChunk(text, configJSON string) (string, error) {
 }
 
 func cgoSkillsBuilderNew(memoryOnly bool, outputDir string) (skillsBuilderHandle, error) {
+	defer pinThread()()
 	cDir := cString(outputDir)
 	defer freeCString(cDir)
 	mem := C.int(0)
@@ -1254,6 +1359,7 @@ func cgoSkillsBuilderFree(h skillsBuilderHandle) {
 }
 
 func cgoSkillsBuilderBuildFromDirs(h skillsBuilderHandle, skillDirsJSON, configJSON string) (string, error) {
+	defer pinThread()()
 	cDirs := cString(skillDirsJSON)
 	defer freeCString(cDirs)
 	cCfg := cString(configJSON)
@@ -1266,6 +1372,7 @@ func cgoSkillsBuilderBuildFromDirs(h skillsBuilderHandle, skillDirsJSON, configJ
 }
 
 func cgoSkillsBuilderWriteCatalog(h skillsBuilderHandle) (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_skills_builder_write_catalog(h.h, &out) != ok {
 		return "", lastError()
@@ -1274,6 +1381,7 @@ func cgoSkillsBuilderWriteCatalog(h skillsBuilderHandle) (string, error) {
 }
 
 func cgoSkillsBuilderToSkillsIndexJSON(h skillsBuilderHandle) (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_skills_builder_to_skills_index_json(h.h, &out) != ok {
 		return "", lastError()
@@ -1282,6 +1390,7 @@ func cgoSkillsBuilderToSkillsIndexJSON(h skillsBuilderHandle) (string, error) {
 }
 
 func cgoSkillsBuilderToSkillsDict(h skillsBuilderHandle) (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_skills_builder_to_skills_dict(h.h, &out) != ok {
 		return "", lastError()
@@ -1290,6 +1399,7 @@ func cgoSkillsBuilderToSkillsDict(h skillsBuilderHandle) (string, error) {
 }
 
 func cgoBuildSkillsIndex(skillDirsJSON, configJSON string) (string, error) {
+	defer pinThread()()
 	cDirs := cString(skillDirsJSON)
 	defer freeCString(cDirs)
 	cCfg := cString(configJSON)
@@ -1302,6 +1412,7 @@ func cgoBuildSkillsIndex(skillDirsJSON, configJSON string) (string, error) {
 }
 
 func cgoWriteSkillsIndex(indexJSON, outputDir string) error {
+	defer pinThread()()
 	cIndex := cString(indexJSON)
 	defer freeCString(cIndex)
 	cDir := cString(outputDir)
@@ -1313,6 +1424,7 @@ func cgoWriteSkillsIndex(indexJSON, outputDir string) error {
 }
 
 func cgoLoadSkillsIndexFromDir(catalogDir string) (string, error) {
+	defer pinThread()()
 	cDir := cString(catalogDir)
 	defer freeCString(cDir)
 	var out *C.char
@@ -1323,6 +1435,7 @@ func cgoLoadSkillsIndexFromDir(catalogDir string) (string, error) {
 }
 
 func cgoRepairSkillChunks(entryDir, docID, configJSON string) error {
+	defer pinThread()()
 	cDir := cString(entryDir)
 	defer freeCString(cDir)
 	cDoc := cString(docID)
@@ -1336,6 +1449,7 @@ func cgoRepairSkillChunks(entryDir, docID, configJSON string) error {
 }
 
 func cgoSkillsIndexFromDecomposedDir(dir string) (string, error) {
+	defer pinThread()()
 	cDir := cString(dir)
 	defer freeCString(cDir)
 	var out *C.char
@@ -1346,6 +1460,7 @@ func cgoSkillsIndexFromDecomposedDir(dir string) (string, error) {
 }
 
 func cgoMdToTree(markdownContent, sourcePath, configJSON string) (string, error) {
+	defer pinThread()()
 	cMd := cString(markdownContent)
 	defer freeCString(cMd)
 	cPath := cString(sourcePath)
@@ -1360,6 +1475,7 @@ func cgoMdToTree(markdownContent, sourcePath, configJSON string) (string, error)
 }
 
 func cgoGetSkillDocument(documentsJSON, docID string) (string, error) {
+	defer pinThread()()
 	cDocs := cString(documentsJSON)
 	defer freeCString(cDocs)
 	cDoc := cString(docID)
@@ -1372,6 +1488,7 @@ func cgoGetSkillDocument(documentsJSON, docID string) (string, error) {
 }
 
 func cgoGetSkillStructure(documentsJSON, docID string) (string, error) {
+	defer pinThread()()
 	cDocs := cString(documentsJSON)
 	defer freeCString(cDocs)
 	cDoc := cString(docID)
@@ -1384,6 +1501,7 @@ func cgoGetSkillStructure(documentsJSON, docID string) (string, error) {
 }
 
 func cgoGetSkillLineContentFromSpec(indexOrDocsJSON, docID, lineNumSpec string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexOrDocsJSON)
 	defer freeCString(cIndex)
 	cDoc := cString(docID)
@@ -1398,6 +1516,7 @@ func cgoGetSkillLineContentFromSpec(indexOrDocsJSON, docID, lineNumSpec string) 
 }
 
 func cgoGetSkillContentRetrieveResult(indexOrDocsJSON, docID, lineNumSpecsJSON, nodeIDSpecsJSON, chunkIDSpecsJSON, optionsJSON string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexOrDocsJSON)
 	defer freeCString(cIndex)
 	cDoc := cString(docID)
@@ -1418,6 +1537,7 @@ func cgoGetSkillContentRetrieveResult(indexOrDocsJSON, docID, lineNumSpecsJSON, 
 }
 
 func cgoReconstructSkillMarkdown(indexOrDocsJSON, docID, lineNumSpecsJSON, nodeIDSpecsJSON, chunkIDSpecsJSON, optionsJSON string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexOrDocsJSON)
 	defer freeCString(cIndex)
 	cDoc := cString(docID)
@@ -1438,6 +1558,7 @@ func cgoReconstructSkillMarkdown(indexOrDocsJSON, docID, lineNumSpecsJSON, nodeI
 }
 
 func cgoWriteReconstructedSkill(catalogDir, indexOrDocsJSON, docID, lineNumSpecsJSON, nodeIDSpecsJSON, chunkIDSpecsJSON, optionsJSON string) error {
+	defer pinThread()()
 	cDir := cString(catalogDir)
 	defer freeCString(cDir)
 	cIndex := cString(indexOrDocsJSON)
@@ -1461,6 +1582,7 @@ func cgoWriteReconstructedSkill(catalogDir, indexOrDocsJSON, docID, lineNumSpecs
 }
 
 func cgoGetSkillLineContent(indexOrDocsJSON, docID, lineNumSpecsJSON, nodeIDSpecsJSON, chunkIDSpecsJSON string) (string, error) {
+	defer pinThread()()
 	cIndex := cString(indexOrDocsJSON)
 	defer freeCString(cIndex)
 	cDoc := cString(docID)
@@ -1479,6 +1601,7 @@ func cgoGetSkillLineContent(indexOrDocsJSON, docID, lineNumSpecsJSON, nodeIDSpec
 }
 
 func cgoParseSkillChunkIDs(spec string) (string, error) {
+	defer pinThread()()
 	cSpec := cString(spec)
 	defer freeCString(cSpec)
 	var out *C.char
@@ -1489,6 +1612,7 @@ func cgoParseSkillChunkIDs(spec string) (string, error) {
 }
 
 func cgoParseSkillNodeIDs(spec string) (string, error) {
+	defer pinThread()()
 	cSpec := cString(spec)
 	defer freeCString(cSpec)
 	var out *C.char
@@ -1499,6 +1623,7 @@ func cgoParseSkillNodeIDs(spec string) (string, error) {
 }
 
 func cgoTokenCountFromDecomposedFrontmatter(content string) (int64, bool, error) {
+	defer pinThread()()
 	cContent := cString(content)
 	defer freeCString(cContent)
 	var out C.long
@@ -1512,6 +1637,7 @@ func cgoTokenCountFromDecomposedFrontmatter(content string) (int64, bool, error)
 }
 
 func cgoReconstructOptionsDefault() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_reconstruct_options_default(&out) != ok {
 		return "", lastError()
@@ -1520,6 +1646,7 @@ func cgoReconstructOptionsDefault() (string, error) {
 }
 
 func cgoCountTokensBatch(textsJSON string) (string, error) {
+	defer pinThread()()
 	cTexts := cString(textsJSON)
 	defer freeCString(cTexts)
 	var out *C.char
@@ -1530,6 +1657,7 @@ func cgoCountTokensBatch(textsJSON string) (string, error) {
 }
 
 func cgoClassifyOptionalChunksBatch(itemsJSON string) (string, error) {
+	defer pinThread()()
 	cItems := cString(itemsJSON)
 	defer freeCString(cItems)
 	var out *C.char
@@ -1540,6 +1668,7 @@ func cgoClassifyOptionalChunksBatch(itemsJSON string) (string, error) {
 }
 
 func cgoToolsCatalogContentHash(toolsJSON, policyFingerprint string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	cFP := cString(policyFingerprint)
@@ -1552,6 +1681,7 @@ func cgoToolsCatalogContentHash(toolsJSON, policyFingerprint string) (string, er
 }
 
 func cgoEnsureToolCatalog(toolsJSON, policyFingerprint, toolsRoot, policy string) (string, error) {
+	defer pinThread()()
 	cTools := cString(toolsJSON)
 	defer freeCString(cTools)
 	cFP := cString(policyFingerprint)
@@ -1571,6 +1701,7 @@ func cgoEnsureToolCatalog(toolsJSON, policyFingerprint, toolsRoot, policy string
 }
 
 func cgoEnsureToolCatalogFromEntries(entriesJSON, enumsJSON, policyFingerprint, toolsRoot, policy string) (string, error) {
+	defer pinThread()()
 	cEntries := cString(entriesJSON)
 	defer freeCString(cEntries)
 	cEnums := cString(enumsJSON)
@@ -1592,6 +1723,7 @@ func cgoEnsureToolCatalogFromEntries(entriesJSON, enumsJSON, policyFingerprint, 
 }
 
 func cgoEnsureSkillsRegistry(sourcePathsJSON, catalogRoot, pageindexConfigJSON, pipeline, indexParamsHash, policy string) (string, error) {
+	defer pinThread()()
 	cPaths := cString(sourcePathsJSON)
 	defer freeCString(cPaths)
 	cRoot := cString(catalogRoot)
@@ -1618,6 +1750,7 @@ func cgoEnsureSkillsRegistry(sourcePathsJSON, catalogRoot, pageindexConfigJSON, 
 }
 
 func cgoBuildPageIndexOnly(skillDirsJSON, configJSON string) (string, error) {
+	defer pinThread()()
 	cDirs := cString(skillDirsJSON)
 	defer freeCString(cDirs)
 	cCfg := cString(configJSON)
@@ -1630,6 +1763,7 @@ func cgoBuildPageIndexOnly(skillDirsJSON, configJSON string) (string, error) {
 }
 
 func cgoBuildChunkVariant(entryDir, docID, pipeline, paramsHash, configJSON string) (string, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1648,6 +1782,7 @@ func cgoBuildChunkVariant(entryDir, docID, pipeline, paramsHash, configJSON stri
 }
 
 func cgoPageIndexValid(entryDir, contentSHA256 string) (bool, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cHash := cString(contentSHA256)
@@ -1660,6 +1795,7 @@ func cgoPageIndexValid(entryDir, contentSHA256 string) (bool, error) {
 }
 
 func cgoChunkVariantValid(entryDir, docID, pipeline, paramsHash string) (bool, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1676,6 +1812,7 @@ func cgoChunkVariantValid(entryDir, docID, pipeline, paramsHash string) (bool, e
 }
 
 func cgoRepairSkillVariantChunks(entryDir, docID, pipeline, paramsHash, configJSON string) error {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1693,6 +1830,7 @@ func cgoRepairSkillVariantChunks(entryDir, docID, pipeline, paramsHash, configJS
 }
 
 func cgoLoadSkillsIndexFromEntry(entryDir, docID, chunkDir string) (string, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1710,6 +1848,7 @@ func cgoLoadSkillsIndexFromEntry(entryDir, docID, chunkDir string) (string, erro
 }
 
 func cgoLoadMergedSkillDocumentJSON(entryDir, docID, chunkDir string) (string, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1727,6 +1866,7 @@ func cgoLoadMergedSkillDocumentJSON(entryDir, docID, chunkDir string) (string, e
 }
 
 func cgoFinalizeSkillDocumentJSON(entryDir, docID, contentSHA256, pipeline, indexParamsJSON, builtAt, sourcePath string) (string, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1749,6 +1889,7 @@ func cgoFinalizeSkillDocumentJSON(entryDir, docID, contentSHA256, pipeline, inde
 }
 
 func cgoUpdateSkillDocumentSourcePath(entryDir, docID, sourcePath string) (string, error) {
+	defer pinThread()()
 	cEntry := cString(entryDir)
 	defer freeCString(cEntry)
 	cDoc := cString(docID)
@@ -1763,6 +1904,7 @@ func cgoUpdateSkillDocumentSourcePath(entryDir, docID, sourcePath string) (strin
 }
 
 func cgoConfigureMemoryCache(configJSON string) error {
+	defer pinThread()()
 	cCfg := cString(configJSON)
 	defer freeCString(cCfg)
 	if C.cyt_configure_memory_cache(cCfg) != ok {
@@ -1772,6 +1914,7 @@ func cgoConfigureMemoryCache(configJSON string) error {
 }
 
 func cgoConfigurePathConstants(mdExt, jsonExt, decomposedPrefix, decomposedRoot, catalogPrefix, defaultCatalogDir string, builderMemoryOnly, writeCatalogPrune bool) error {
+	defer pinThread()()
 	cMd := cString(mdExt)
 	defer freeCString(cMd)
 	cJSON := cString(jsonExt)
@@ -1799,6 +1942,7 @@ func cgoConfigurePathConstants(mdExt, jsonExt, decomposedPrefix, decomposedRoot,
 }
 
 func cgoPathMdExt() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_md_ext(&out) != ok {
 		return "", lastError()
@@ -1807,6 +1951,7 @@ func cgoPathMdExt() (string, error) {
 }
 
 func cgoPathJsonExt() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_json_ext(&out) != ok {
 		return "", lastError()
@@ -1815,6 +1960,7 @@ func cgoPathJsonExt() (string, error) {
 }
 
 func cgoPathDecomposedPrefix() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_decomposed_prefix(&out) != ok {
 		return "", lastError()
@@ -1823,6 +1969,7 @@ func cgoPathDecomposedPrefix() (string, error) {
 }
 
 func cgoPathDecomposedRoot() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_decomposed_root(&out) != ok {
 		return "", lastError()
@@ -1831,6 +1978,7 @@ func cgoPathDecomposedRoot() (string, error) {
 }
 
 func cgoPathCatalogPrefix() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_catalog_prefix(&out) != ok {
 		return "", lastError()
@@ -1839,6 +1987,7 @@ func cgoPathCatalogPrefix() (string, error) {
 }
 
 func cgoPathDefaultCatalogDir() (string, error) {
+	defer pinThread()()
 	var out *C.char
 	if C.cyt_path_default_catalog_dir(&out) != ok {
 		return "", lastError()
@@ -1847,14 +1996,17 @@ func cgoPathDefaultCatalogDir() (string, error) {
 }
 
 func cgoPathBuilderMemoryOnly() (bool, error) {
+	defer pinThread()()
 	return fmtBoolQuery("PathBuilderMemoryOnly", C.cyt_path_builder_memory_only())
 }
 
 func cgoPathWriteCatalogPrune() (bool, error) {
+	defer pinThread()()
 	return fmtBoolQuery("PathWriteCatalogPrune", C.cyt_path_write_catalog_prune())
 }
 
 func cgoToolPassThrough(ctxJSON, toolID string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	cTool := cString(toolID)
@@ -1863,102 +2015,119 @@ func cgoToolPassThrough(ctxJSON, toolID string) (bool, error) {
 }
 
 func cgoFullPassThrough(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("FullPassThrough", C.cyt_full_pass_through(cCtx))
 }
 
 func cgoNeedsPartition(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("NeedsPartition", C.cyt_needs_partition(cCtx))
 }
 
 func cgoNeedsPrunedRecompose(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("NeedsPrunedRecompose", C.cyt_needs_pruned_recompose(cCtx))
 }
 
 func cgoSystemToolsPassThrough(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("SystemToolsPassThrough", C.cyt_system_tools_pass_through(cCtx))
 }
 
 func cgoMcpToolsPassThrough(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("McpToolsPassThrough", C.cyt_mcp_tools_pass_through(cCtx))
 }
 
 func cgoNeedsDescriptionReinstate(ctxJSON string) (bool, error) {
+	defer pinThread()()
 	cCtx := cString(ctxJSON)
 	defer freeCString(cCtx)
 	return fmtBoolQuery("NeedsDescriptionReinstate", C.cyt_needs_description_reinstate(cCtx))
 }
 
 func cgoIsSystemChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsSystemChunk", C.cyt_is_system_chunk(cItem))
 }
 
 func cgoIsNonSystemChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsNonSystemChunk", C.cyt_is_non_system_chunk(cItem))
 }
 
 func cgoIsDecomposedToolRootChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsDecomposedToolRootChunk", C.cyt_is_decomposed_tool_root_chunk(cItem))
 }
 
 func cgoIsDecomposedOptionalPropertyChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsDecomposedOptionalPropertyChunk", C.cyt_is_decomposed_optional_property_chunk(cItem))
 }
 
 func cgoIsSystemRootChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsSystemRootChunk", C.cyt_is_system_root_chunk(cItem))
 }
 
 func cgoIsMcpRootChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsMcpRootChunk", C.cyt_is_mcp_root_chunk(cItem))
 }
 
 func cgoIsSystemOptionalChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsSystemOptionalChunk", C.cyt_is_system_optional_chunk(cItem))
 }
 
 func cgoIsMcpOptionalChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsMcpOptionalChunk", C.cyt_is_mcp_optional_chunk(cItem))
 }
 
 func cgoIsDirectRootOptionalPropertyChunk(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("IsDirectRootOptionalPropertyChunk", C.cyt_is_direct_root_optional_property_chunk(cItem))
 }
 
 func cgoRootChunkPropertiesEmpty(itemJSON string) (bool, error) {
+	defer pinThread()()
 	cItem := cString(itemJSON)
 	defer freeCString(cItem)
 	return fmtBoolQuery("RootChunkPropertiesEmpty", C.cyt_root_chunk_properties_empty(cItem))
 }
 
 func cgoStashSystemTools(toolsJSON string) (string, error) {
+	defer pinThread()()
 	cInput := cString(toolsJSON)
 	defer freeCString(cInput)
 	var out *C.char
@@ -1969,6 +2138,7 @@ func cgoStashSystemTools(toolsJSON string) (string, error) {
 }
 
 func cgoRestoreSystemTools(stashJSON string) (string, error) {
+	defer pinThread()()
 	cInput := cString(stashJSON)
 	defer freeCString(cInput)
 	var out *C.char
@@ -1979,6 +2149,7 @@ func cgoRestoreSystemTools(stashJSON string) (string, error) {
 }
 
 func cgoStashMcpTools(toolsJSON string) (string, error) {
+	defer pinThread()()
 	cInput := cString(toolsJSON)
 	defer freeCString(cInput)
 	var out *C.char
@@ -1989,6 +2160,7 @@ func cgoStashMcpTools(toolsJSON string) (string, error) {
 }
 
 func cgoRestoreMcpTools(stashJSON string) (string, error) {
+	defer pinThread()()
 	cInput := cString(stashJSON)
 	defer freeCString(cInput)
 	var out *C.char

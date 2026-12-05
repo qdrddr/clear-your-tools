@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -10,29 +12,108 @@ from pathlib import Path
 
 import pytest
 
-import tests.support.bootstrap_env  # noqa: F401
-from tests.support.credential_helpers import apply_ci_credential_stubs, install_test_pre_dotenv
+_TRUTHY = {"1", "true", "yes", "on"}
+_MANUAL_CATEGORY_FLAGS = ("--run-integration", "--run-paid", "--run-qa", "--run-runtime")
+_MANUAL_CATEGORY_ENV = (
+    "CYT_RUN_INTEGRATION_TESTS",
+    "CYT_RUN_PAID_TESTS",
+    "CYT_RUN_QA_TESTS",
+    "CYT_RUN_RUNTIME_TESTS",
+)
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in _TRUTHY
+
+
+def _real_user_home_requested() -> bool:
+    """Manual categories drive real agent CLIs and credentials, so they keep the real home."""
+    if _env_flag("CYT_TEST_REAL_HOME"):
+        return True
+    if any(flag in sys.argv for flag in _MANUAL_CATEGORY_FLAGS):
+        return True
+    return any(_env_flag(name) for name in _MANUAL_CATEGORY_ENV)
+
+
+def _isolate_session_user_home() -> Path | None:
+    """Point every home-derived location at a throwaway directory for the whole run.
+
+    Runs before any ``cyt`` import so import-time constants and collection-time
+    ``load_config()`` calls resolve there too. ``Path.home()`` / ``expanduser()`` read
+    ``USERPROFILE`` on Windows and ``HOME`` elsewhere, so both are set; ``APPDATA`` /
+    ``LOCALAPPDATA`` and the XDG dirs cover per-user config and cache roots.
+    """
+    if _real_user_home_requested():
+        return None
+    home = Path(tempfile.mkdtemp(prefix="cyt-test-home-")).resolve()
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    env = {
+        "HOME": home,
+        "USERPROFILE": home,
+        "XDG_CONFIG_HOME": home / ".config",
+        "XDG_CACHE_HOME": home / ".cache",
+        "XDG_DATA_HOME": home / ".local" / "share",
+        "XDG_STATE_HOME": home / ".local" / "state",
+    }
+    if os.name == "nt":
+        env["APPDATA"] = home / "AppData" / "Roaming"
+        env["LOCALAPPDATA"] = home / "AppData" / "Local"
+    for name, path in env.items():
+        path.mkdir(parents=True, exist_ok=True)
+        os.environ[name] = str(path)
+    return home
+
+
+ISOLATED_SESSION_HOME = _isolate_session_user_home()
+
+import tests.support.bootstrap_env  # noqa: E402, F401
+from tests.support.credential_helpers import (  # noqa: E402
+    apply_ci_credential_stubs,
+    install_test_pre_dotenv,
+)
 
 if os.name == "nt":
-    _temporary_directory = tempfile.TemporaryDirectory
+    _monkeypatch_setenv = pytest.MonkeyPatch.setenv
 
-    def _windows_temporary_directory(
-        suffix: str | None = None,
-        prefix: str | None = None,
-        dir: str | os.PathLike[str] | None = None,  # noqa: A002
-        *,
-        ignore_cleanup_errors: bool = False,
-        delete: bool = True,
-    ) -> tempfile.TemporaryDirectory[str]:
-        return _temporary_directory(
-            suffix=suffix,
-            prefix=prefix,
-            dir=dir,
-            ignore_cleanup_errors=True,
-            delete=delete,
-        )
+    def _setenv_home_with_userprofile(
+        self: pytest.MonkeyPatch,
+        name: str,
+        value: str,
+        prepend: str | None = None,
+    ) -> None:
+        """Windows resolves ``~`` from USERPROFILE: a HOME-only redirect must move it too."""
+        _monkeypatch_setenv(self, name, value, prepend)
+        if name == "HOME":
+            _monkeypatch_setenv(self, "USERPROFILE", value)
 
-    tempfile.TemporaryDirectory = _windows_temporary_directory  # type: ignore[misc,assignment]
+    pytest.MonkeyPatch.setenv = _setenv_home_with_userprofile  # type: ignore[method-assign]
+
+# Set CYT_TEST_STRICT_TEMPDIR_CLEANUP=1 to surface leaked Windows file handles (WinError 32).
+if os.name == "nt" and not _env_flag("CYT_TEST_STRICT_TEMPDIR_CLEANUP"):
+
+    class _WindowsTemporaryDirectory(tempfile.TemporaryDirectory[str]):
+        """``TemporaryDirectory`` that always tolerates cleanup errors (leaked handles)."""
+
+        def __init__(
+            self,
+            suffix: str | None = None,
+            prefix: str | None = None,
+            dir: str | os.PathLike[str] | None = None,  # noqa: A002
+            ignore_cleanup_errors: bool = False,
+            *,
+            delete: bool = True,
+        ) -> None:
+            super().__init__(
+                suffix=suffix,
+                prefix=prefix,
+                dir=dir,
+                ignore_cleanup_errors=True,
+                delete=delete,
+            )
+
+    # typeshed declares ``TemporaryDirectory`` as a class definition, so rebinding it is a
+    # runtime monkeypatch: do it through pytest's MonkeyPatch for the whole process.
+    pytest.MonkeyPatch().setattr(tempfile, "TemporaryDirectory", _WindowsTemporaryDirectory)
 
 DEFAULT_LLM_PRUNE_AGENT = "cursor"
 INTEGRATION_SKIP_REASON = (
@@ -93,10 +174,25 @@ def _cleanup_new_hook_debug_files(before: dict[Path, set[Path]]) -> None:
 
 
 def isolate_user_home(monkeypatch: pytest.MonkeyPatch, home: Path) -> None:
-    """Point HOME and USERPROFILE at the same directory (Windows + Unix)."""
-    home_str = str(home)
-    monkeypatch.setenv("HOME", home_str)
-    monkeypatch.setenv("USERPROFILE", home_str)
+    """Point HOME, USERPROFILE and the per-user config/cache roots at *home* (Windows + Unix)."""
+    for name, path in isolated_home_env(home).items():
+        monkeypatch.setenv(name, path)
+
+
+def isolated_home_env(home: Path) -> dict[str, str]:
+    """Env overrides that keep a subprocess (or the current test) inside *home*."""
+    env = {
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+    }
+    if os.name == "nt":
+        env["APPDATA"] = str(home / "AppData" / "Roaming")
+        env["LOCALAPPDATA"] = str(home / "AppData" / "Local")
+    return env
 
 
 def temporary_test_directory() -> tempfile.TemporaryDirectory[str]:  # pyright: ignore[reportGeneralTypeIssues]
@@ -151,6 +247,26 @@ def _isolate_cyt_client_user_config(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cyt_client_config, "resolve_config_path", isolated_resolve_config_path)
 
 
+# Environment variables the workspace resolver reads (cyt.hook.workspace_resolution).
+# Unit tests and the subprocess environments they build must drop all of them, or a
+# developer's IDE terminal (CYT_WORKSPACE, CURSOR_WORKSPACE_LABEL, ...) leaks into results.
+WORKSPACE_RESOLUTION_ENV_KEYS: tuple[str, ...] = (
+    "CYT_WORKSPACE",
+    "CYT_SHELL_WORKSPACE",
+    "PWD",
+    "OLDPWD",
+    "WORKSPACE_FOLDER",
+    "VSCODE_WORKSPACE_FOLDER",
+    "CURSOR_WORKSPACE_FOLDER",
+    "CYT_HOOK_CWD",
+    "CYT_TIER_WORKSPACE",
+    "CURSOR_WORKSPACE_LABEL",
+    # Agent project dirs read by cyt_client.rules_file for payloads without cwd.
+    "CURSOR_PROJECT_DIR",
+    "CODEX_PROJECT_DIR",
+)
+
+
 @pytest.fixture(autouse=True)
 def _isolate_workspace_resolution_env(
     monkeypatch: pytest.MonkeyPatch,
@@ -159,19 +275,8 @@ def _isolate_workspace_resolution_env(
     """Keep developer shell CYT_WORKSPACE/CYT_SHELL_WORKSPACE and launch leaks out of unit tests."""
     from cyt.hook.workspace_resolution import CYT_SHELL_WORKSPACE_ENV, CYT_WORKSPACE_ENV
 
-    keys = (
-        CYT_WORKSPACE_ENV,
-        CYT_SHELL_WORKSPACE_ENV,
-        "PWD",
-        "OLDPWD",
-        "WORKSPACE_FOLDER",
-        "VSCODE_WORKSPACE_FOLDER",
-        "CURSOR_WORKSPACE_FOLDER",
-        "CYT_HOOK_CWD",
-        "CYT_TIER_WORKSPACE",
-        "CURSOR_WORKSPACE_LABEL",
-    )
-    saved = {key: os.environ.pop(key, None) for key in keys}
+    assert {CYT_WORKSPACE_ENV, CYT_SHELL_WORKSPACE_ENV} <= set(WORKSPACE_RESOLUTION_ENV_KEYS)
+    saved = {key: os.environ.pop(key, None) for key in WORKSPACE_RESOLUTION_ENV_KEYS}
     registry_path = tmp_path / "active-workspaces.json"
     registry_path.write_text("{}\n", encoding="utf-8")
     monkeypatch.setattr("cyt.hook.active_workspace._ACTIVE_WORKSPACE_FILE", registry_path)
@@ -181,6 +286,96 @@ def _isolate_workspace_resolution_env(
             os.environ.pop(key, None)
         else:
             os.environ[key] = value
+
+
+_CHECKOUT_ROOT = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def _isolate_checkout_workspace(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Never treat the developer's checkout (pytest's cwd) as the consumer workspace.
+
+    ``CytInstallScope.from_cwd()`` is the fallback of hook/MCP setup and uninstall, and the
+    process cwd is the fallback for a hook payload without ``cwd`` (pairing repair); without
+    this, a test that omits ``scope`` migrates or restores the real ``.cursor/mcp.json``,
+    ``.mcp.json``, ``.codex/config.toml``, ``.agents/cyt/config`` and ``.vscode/settings.json``
+    of this repository. Tests that need a workspace pass ``scope``/``cwd`` or ``chdir`` to
+    ``tmp_path``, which this leaves untouched.
+    """
+    import cyt.hook.install_scope as install_scope
+    import cyt.hook.workspace_resolution as workspace_resolution
+    import cyt_client.rules_file as rules_file
+
+    detect = install_scope.detect_workspace_root
+    payload_cwd = rules_file._workspace_path_from_cwd
+
+    def detect_outside_checkout(*, cwd: Path | None = None) -> Path | None:
+        root = detect(cwd=cwd)
+        if root is not None and root.resolve() == _CHECKOUT_ROOT:
+            return None
+        return root
+
+    def payload_cwd_outside_checkout() -> str | None:
+        # Hook payloads without cwd/workspace_roots fall back to the process cwd (pairing
+        # repair would then rewrite this repository's .cursor/mcp.json).
+        path = payload_cwd()
+        if path is not None and Path(path).resolve() == _CHECKOUT_ROOT:
+            return None
+        return path
+
+    monkeypatch.setattr(install_scope, "detect_workspace_root", detect_outside_checkout)
+    monkeypatch.setattr(workspace_resolution, "detect_workspace_root", detect_outside_checkout)
+    monkeypatch.setattr(rules_file, "_workspace_path_from_cwd", payload_cwd_outside_checkout)
+
+
+# Agent and CYT config files of a workspace, relative to its root.
+_CHECKOUT_AGENT_CONFIG_FILES = frozenset(
+    {
+        ".cursor/mcp.json",
+        ".cursor/hooks.json",
+        ".mcp.json",
+        ".claude/settings.json",
+        ".claude/settings.local.json",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".vscode/settings.json",
+    },
+)
+
+
+def _checkout_agent_config_rel(path: Path) -> str | None:
+    try:
+        rel = path.resolve().relative_to(_CHECKOUT_ROOT).as_posix()
+    except (OSError, ValueError):
+        return None
+    if rel in _CHECKOUT_AGENT_CONFIG_FILES or rel.startswith(".agents/cyt/config/"):
+        return rel
+    return None
+
+
+@pytest.fixture(autouse=True)
+def _forbid_checkout_agent_config_writes(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Fail any test that rewrites this repository's own agent or CYT config files.
+
+    Every config write goes through ``atomic_write_config_text`` and so through
+    ``replace_with_retry``. The write is refused and also recorded, so a caller that
+    swallows the error still fails the test at teardown.
+    """
+    import cyt.platform.atomic as atomic
+
+    replace = atomic.replace_with_retry
+    violations: list[str] = []
+
+    def guarded_replace(src: Path, dst: Path, *args: object, **kwargs: object) -> None:
+        rel = _checkout_agent_config_rel(Path(dst))
+        if rel is not None:
+            violations.append(rel)
+            raise AssertionError(f"unit test tried to rewrite the checkout's {rel}")
+        replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(atomic, "replace_with_retry", guarded_replace)
+    yield
+    assert not violations, f"unit test rewrote checkout config files: {sorted(set(violations))}"
 
 
 @pytest.fixture(autouse=True)
@@ -348,6 +543,15 @@ def _isolate_agent_hook_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         hook_invocation,
         "cursor_hooks_dir",
         lambda: isolated_cursor_hooks_dir,
+    )
+    # agent_cyt_uv_dir() resolves ~/.<agent>/hooks/cyt from this mapping; without the patch
+    # tests rewrite the developer's real wrapper scripts (e.g. ~/.cursor/hooks/cyt/mcp-dev.cmd).
+    import cyt.hook.workspace_resolution as workspace_resolution
+
+    monkeypatch.setattr(
+        workspace_resolution,
+        "_AGENT_HOOKS_HOME",
+        {agent: str(root / agent) for agent in ("cursor", "claude", "codex")},
     )
 
 

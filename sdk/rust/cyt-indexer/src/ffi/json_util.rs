@@ -16,14 +16,8 @@ use std::ptr;
 
 /// Clamp a validated `i64` to the platform `c_long` range for FFI returns.
 #[cfg(windows)]
-pub const fn i64_to_c_long(value: i64) -> c_long {
-    if value > c_long::MAX as i64 {
-        c_long::MAX
-    } else if value < c_long::MIN as i64 {
-        c_long::MIN
-    } else {
-        value as c_long
-    }
+pub fn i64_to_c_long(value: i64) -> c_long {
+    c_long::try_from(value).unwrap_or(if value < 0 { c_long::MIN } else { c_long::MAX })
 }
 
 /// Clamp a validated `i64` to the platform `c_long` range for FFI returns.

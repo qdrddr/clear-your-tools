@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -24,7 +25,8 @@ def given_user_prompt_payload(gherkin_context: GherkinContext) -> None:
     gherkin_context.payload = {
         "hook_event_name": "UserPromptSubmit",
         "prompt": "hello",
-        "cwd": "/tmp/isolated-project",
+        # Absolute on every OS; "/tmp/..." has no drive on Windows.
+        "cwd": "C:/tmp/isolated-project" if sys.platform == "win32" else "/tmp/isolated-project",
     }
 
 

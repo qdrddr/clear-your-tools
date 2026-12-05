@@ -11,7 +11,7 @@ import logging
 import re
 import struct
 import zlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -34,6 +34,7 @@ from cyt.config import (
     reverse_proxy_cfg,
     stats_db_path,
 )
+from cyt.proxy.local_guard import LocalRequestGuard
 from cyt.proxy.pruning_debug import (
     format_decomposed_paths_lines as _format_decomposed_paths_lines,
 )
@@ -51,6 +52,7 @@ from cyt.proxy.transport import (
     forward_upstream,
     header_content_encoding,
     http2_package_available,
+    redact_headers,
     reverse_debug_log_path,
     reverse_debug_original_log_path,
     reverse_debug_proxy_log_path,
@@ -65,6 +67,14 @@ from cyt.pruners.remote import PrunerSettingsCache
 METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"]
 BODY_METHODS = frozenset({"POST", "PUT", "PATCH"})
 _BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
+
+# Upstream client limits. Reads stay unbounded: a model may think for minutes between bytes.
+# Connect, write and pool waits are bounded so a black-holed upstream or an exhausted pool
+# surfaces as a 502 instead of hanging the agent.
+UPSTREAM_CONNECT_TIMEOUT_SECONDS = 10.0
+UPSTREAM_WRITE_TIMEOUT_SECONDS = 60.0
+UPSTREAM_POOL_TIMEOUT_SECONDS = 30.0
+STARTUP_PROBE_TIMEOUT_SECONDS = 5.0
 
 logger = logging.getLogger(__name__)
 
@@ -353,6 +363,18 @@ def is_startup_probe(method: str, path_suffix: str) -> bool:
     return method.upper() == "HEAD" and path_suffix in ("", "/")
 
 
+def upstream_timeout() -> httpx.Timeout:
+    """Timeouts for the shared upstream client (see the ``UPSTREAM_*`` constants)."""
+    import httpx
+
+    return httpx.Timeout(
+        connect=UPSTREAM_CONNECT_TIMEOUT_SECONDS,
+        read=None,
+        write=UPSTREAM_WRITE_TIMEOUT_SECONDS,
+        pool=UPSTREAM_POOL_TIMEOUT_SECONDS,
+    )
+
+
 async def upstream_reachable(
     client: httpx.AsyncClient,
     upstream_base: str,
@@ -363,7 +385,12 @@ async def upstream_reachable(
 
     url = upstream_base.rstrip("/") or upstream_base
     try:
-        async with client.stream("HEAD", url, headers=headers):
+        async with client.stream(
+            "HEAD",
+            url,
+            headers=headers,
+            timeout=httpx.Timeout(STARTUP_PROBE_TIMEOUT_SECONDS),
+        ):
             return True
     except httpx.HTTPError:
         return False
@@ -794,7 +821,7 @@ async def _save_debug_original_request(
         "query": query or None,
         "target_url": target_url,
         "timestamp": datetime.now(UTC).isoformat(),
-        "headers": dict(request.headers),
+        "headers": redact_headers(request.headers),
         "body": body_for_original_snapshot(
             body,
             content_type,
@@ -854,7 +881,7 @@ async def _handle_debug_snapshot(
         "query": query or None,
         "target_url": target_url,
         "timestamp": datetime.now(UTC).isoformat(),
-        "headers": forward_headers,
+        "headers": redact_headers(forward_headers),
         "body": body_for_snapshot(
             body,
             content_type,
@@ -1148,7 +1175,12 @@ async def _proxy_request(
         if pruning.tools_final:
             from cyt.tiers.feedback import record_tools_injected_feedback
 
-            record_tools_injected_feedback(pruning.tools_final, config=config or {})
+            # SQLite write (30 s busy timeout): keep it off the event loop.
+            await asyncio.to_thread(
+                record_tools_injected_feedback,
+                pruning.tools_final,
+                config=config or {},
+            )
 
     if (
         skills_meta is not None
@@ -1253,9 +1285,17 @@ def create_app(
     pruner_settings: PrunerSettingsCache | None = None,
     http2_upstream: bool = False,
     launch_agent: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> Starlette:
+    """Build the proxy / hook ASGI app.
+
+    *allowed_hosts* turns on ``Host`` validation (DNS-rebinding protection): pass the extra
+    host names the server is reachable under, or ``()`` for loopback only. ``None`` skips it
+    for in-process ASGI clients; ``Origin`` validation is always on.
+    """
     import httpx
     from starlette.applications import Starlette
+    from starlette.middleware import Middleware
     from starlette.responses import JSONResponse
     from starlette.routing import Route
 
@@ -1266,10 +1306,15 @@ def create_app(
         )
 
     @asynccontextmanager
-    async def lifespan(app: Starlette) -> AsyncIterator[None]:
+    async def lifespan(app: Starlette) -> AsyncGenerator[None]:
         from cyt.hook.catalog_registry import load_catalog_registry_from_disk
+        from cyt.proxy.tls_trust import httpx_verify
 
-        client = httpx.AsyncClient(timeout=None, http2=use_http2_upstream)
+        client = httpx.AsyncClient(
+            timeout=upstream_timeout(),
+            http2=use_http2_upstream,
+            verify=httpx_verify(http2=use_http2_upstream),
+        )
         app.state.http_client = client
         app.state.pruner_settings = pruner_settings
         if config is not None:
@@ -1297,7 +1342,8 @@ def create_app(
             payload["agent"] = launch_agent
         cyt_config: dict[str, Any] | None = getattr(request.app.state, "cyt_config", None)
         if cyt_config is not None:
-            payload.update(_catalog_health_payload(cyt_config))
+            # Reads .env files and catalog state from disk: keep it off the event loop.
+            payload.update(await asyncio.to_thread(_catalog_health_payload, cyt_config))
         return JSONResponse(payload)
 
     from cyt.hook.http_server import (
@@ -1306,6 +1352,7 @@ def create_app(
         hook_catalog_status,
         hook_connect,
         hook_permissions_changed,
+        hook_shutdown,
         hook_tier_feedback,
         hook_tool_examples_record,
     )
@@ -1328,6 +1375,7 @@ def create_app(
         routes=[
             Route("/health", health, methods=["GET"]),
             Route("/hook/connect", hook_connect, methods=["POST"]),
+            Route("/hook/shutdown", hook_shutdown, methods=["POST"]),
             Route("/hook/inject", hook_connect, methods=["POST"]),
             Route("/hook/catalog/register", hook_catalog_register, methods=["POST"]),
             Route("/hook/catalog/deregister", hook_catalog_deregister, methods=["POST"]),
@@ -1338,6 +1386,7 @@ def create_app(
             Route("/{path:path}", proxy, methods=METHODS),
         ],
         lifespan=lifespan,
+        middleware=[Middleware(LocalRequestGuard, allowed_hosts=allowed_hosts)],
     )
     # Available before lifespan (httpx ASGITransport tests do not run Starlette lifespan).
     if config is not None:
@@ -1401,6 +1450,7 @@ async def serve_reverse_async(
         pruner_settings=pruner_settings,
         http2_upstream=http2_upstream,
         launch_agent=launch_agent,
+        allowed_hosts=(host,),
     )
 
     if http2_serve:

@@ -69,21 +69,38 @@ def _resolve_skill_command(match: MatchedSkill) -> str | None:
     return None
 
 
+_XML_DOUBLE_QUOTED_ATTR_ESCAPES = str.maketrans(
+    {"&": "&amp;", '"': "&quot;", "<": "&lt;", ">": "&gt;", "\n": "&#10;", "\r": "&#13;"},
+)
+
+
+def _xml_double_quoted_attr(value: str) -> str:
+    # Plain XML escaping (no JSON step) so Windows/POSIX paths keep their backslashes.
+    return value.translate(_XML_DOUBLE_QUOTED_ATTR_ESCAPES)
+
+
 def _skill_open_tag(
     path: str,
     name: str | None,
     *,
     command: str | None = None,
 ) -> str:
+    """Return the ``<skill>`` open tag; name, path and command are attribute-escaped.
+
+    Names and ``mcpc_command`` values can come from third-party MCP servers, and the
+    Windows command form contains ``'`` (``mcpc --json '@s' ...``).
+    """
+    from cyt.tools.inject import _xml_single_quoted_attr
+
+    quoted_name = f'name="{_xml_double_quoted_attr(name)}"' if name else ""
     if command:
-        attrs = []
-        if name:
-            attrs.append(f'name="{name}"')
-        attrs.append(f"command='{command}'")
+        attrs = [quoted_name] if quoted_name else []
+        attrs.append(f"command='{_xml_single_quoted_attr(command)}'")
         return f"<skill {' '.join(attrs)}>"
-    if name:
-        return f'<skill name="{name}" path="{path}">'
-    return f'<skill path="{path}">'
+    quoted_path = f'path="{_xml_double_quoted_attr(path)}"'
+    if quoted_name:
+        return f"<skill {quoted_name} {quoted_path}>"
+    return f"<skill {quoted_path}>"
 
 
 def injection_tier_for_skill(match: MatchedSkill) -> str | None:
@@ -144,8 +161,6 @@ def _display_skill_path(file_path: str) -> str:
 
 def format_skill_item(match: MatchedSkill, *, full: bool = False) -> str:
     """Format a single ``<skill>…</skill>`` block (no ``<agent-skills>`` wrapper)."""
-    from cyt.tools.inject import _xml_single_quoted_attr
-
     path = _display_skill_path(match.file_path)
     if full:
         body = match.markdown.rstrip()
@@ -154,8 +169,6 @@ def format_skill_item(match: MatchedSkill, *, full: bool = False) -> str:
     if not body:
         return ""
     command = _resolve_skill_command(match)
-    if command:
-        command = _xml_single_quoted_attr(command)
     return "\n".join(
         [
             _skill_open_tag(path, match.name, command=command),

@@ -198,6 +198,11 @@ class TestHookModeCodexArgs:
 
 
 class TestHookModeEnvReport:
+    @pytest.fixture(autouse=True)
+    def _posix_recipes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # These tests assert POSIX shell recipes; Windows prints PowerShell syntax.
+        monkeypatch.setattr("cyt.launch.env_report.is_windows", lambda: False)
+
     def test_hook_mode_recipe_omits_proxy_urls(
         self,
         capsys: pytest.CaptureFixture[str],

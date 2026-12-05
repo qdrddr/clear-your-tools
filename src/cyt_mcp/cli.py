@@ -8,6 +8,7 @@ import json
 import logging
 import sys
 from collections.abc import Callable, Coroutine
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,7 +34,7 @@ from cyt_mcp.transport import refresh_runtime_cache
 logger = logging.getLogger(__name__)
 
 CatalogSource = str
-BackgroundCatalogRefreshFn = Callable[[], Coroutine[Any, Any, None]]
+BackgroundCatalogRefreshFn = Callable[..., Coroutine[Any, Any, None]]
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -96,7 +97,137 @@ def _build_parser() -> argparse.ArgumentParser:
     search.add_argument("--agent", help="Agent harness")
     search.add_argument("--json", action="store_true", help="Print JSON to stdout")
     search.add_argument("--config", type=Path, default=None)
+
+    auth = sub.add_parser(
+        "auth",
+        help="Sign in to remote MCP servers that need OAuth (browser login)",
+    )
+    auth_sub = auth.add_subparsers(dest="auth_command", required=True)
+    login = auth_sub.add_parser("login", help="Open a browser and sign in to a server")
+    login.add_argument("server", nargs="?", help="Server name (default: every server needing it)")
+    login.add_argument("--agent", help="Agent harness")
+    login.add_argument("--config", type=Path, default=None)
+    login.add_argument("--timeout", type=float, default=300.0, help="Seconds to wait for login")
+    login.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
+    status = auth_sub.add_parser("status", help="Show sign-in state of remote servers")
+    status.add_argument("--agent", help="Agent harness")
+    status.add_argument("--config", type=Path, default=None)
+    status.add_argument("--json", action="store_true", help="Print JSON to stdout")
+    logout = auth_sub.add_parser("logout", help="Forget stored tokens for a server")
+    logout.add_argument("server", help="Server name")
+    logout.add_argument("--agent", help="Agent harness")
+    logout.add_argument("--config", type=Path, default=None)
+
+    trust = sub.add_parser(
+        "trust",
+        help="Approve this workspace's MCP server definitions (see CYT_MCP_WORKSPACE_TRUST)",
+    )
+    trust.add_argument("--agent", help="Agent harness")
+    trust.add_argument("--config", type=Path, default=None)
+    trust.add_argument("--status", action="store_true", help="Only report whether it is approved")
     return parser
+
+
+def _describe_backend(spec: object) -> str:
+    if not isinstance(spec, dict):
+        return "(invalid entry)"
+    url = spec.get("url") or spec.get("serverUrl") or spec.get("httpUrl")
+    if url:
+        return str(url)
+    args = spec.get("args")
+    parts = [str(spec.get("command") or "")]
+    if isinstance(args, list):
+        parts.extend(str(item) for item in args)
+    return " ".join(part for part in parts if part)
+
+
+def _run_trust(config: AggregatorConfig, *, status_only: bool) -> int:
+    from cyt_mcp.config import (
+        _load_mcp_server_defs_payload,
+        _resolve_workspace_server_defs_path,
+        is_workspace_defs_trusted,
+        trust_workspace_defs,
+    )
+
+    defs_path = _resolve_workspace_server_defs_path(config.agent, config.workspace_root)
+    if defs_path is None:
+        print("No workspace MCP server definitions found.", file=sys.stderr)
+        return 1
+    if status_only:
+        trusted = is_workspace_defs_trusted(defs_path)
+        print(f"{defs_path}: {'approved' if trusted else 'not approved'}", file=sys.stderr)
+        return 0 if trusted else 1
+    try:
+        servers = _load_mcp_server_defs_payload(defs_path).get("mcpServers")
+    except (OSError, ValueError) as exc:
+        print(f"Cannot read {defs_path}: {exc}", file=sys.stderr)
+        return 1
+    for name, spec in (servers if isinstance(servers, dict) else {}).items():
+        print(f"  {name}: {_describe_backend(spec)}", file=sys.stderr)
+    if not trust_workspace_defs(defs_path):
+        print(f"Cannot read {defs_path}", file=sys.stderr)
+        return 1
+    print(f"Approved {defs_path}", file=sys.stderr)
+    return 0
+
+
+async def _run_auth_status(config: AggregatorConfig, *, as_json: bool) -> int:
+    from cyt_mcp import oauth
+
+    rows = await oauth.run_status(config.mcp_servers)
+    if as_json:
+        print(json.dumps(rows, indent=2))
+        return 0
+    if not rows:
+        print("No remote MCP servers configured.", file=sys.stderr)
+    for row in rows:
+        if not row["oauth"]:
+            state = "static credentials"
+        elif row["signed_in"]:
+            state = "signed in"
+        else:
+            state = "not signed in"
+        print(f"{row['server']}: {state}  ({row['url']})")
+    return 0
+
+
+async def _run_auth(config: AggregatorConfig, args: argparse.Namespace) -> int:
+    from cyt_mcp import oauth
+
+    command = str(args.auth_command)
+    if command == "status":
+        return await _run_auth_status(config, as_json=bool(getattr(args, "json", False)))
+
+    remote = oauth.remote_specs(config.mcp_servers)
+    raw_name = getattr(args, "server", None)
+    name: str | None = str(raw_name) if raw_name else None
+    if name is not None and name not in remote:
+        known = ", ".join(sorted(remote)) or "none"
+        print(f"Unknown remote MCP server '{name}'. Remote servers: {known}", file=sys.stderr)
+        return 1
+    if command == "logout" and name is not None:
+        await oauth.run_logout(name, remote[name])
+        print(f"Signed out of '{name}'.", file=sys.stderr)
+        return 0
+
+    targets = (
+        [name]
+        if name is not None
+        else [key for key, spec in remote.items() if oauth.spec_wants_oauth(spec)]
+    )
+    if not targets:
+        print("No remote MCP servers need sign-in.", file=sys.stderr)
+        return 0
+    codes = [
+        await oauth.run_login(
+            target,
+            remote[target],
+            auto=bool(getattr(args, "auto", False)),
+            timeout_seconds=float(getattr(args, "timeout", 300.0)),
+        )
+        for target in targets
+    ]
+    return max(codes)
 
 
 async def _run_search(config: AggregatorConfig, tool_name: str) -> int:
@@ -231,16 +362,20 @@ def _start_pairing_repair_thread(config: AggregatorConfig) -> None:
     }
     if hook_skip_enabled(startup_payload):
         return
-    threading.Thread(
-        target=repair_pairing_from_mcp_runtime,
-        kwargs={
-            "agent": config.agent,
-            "catalog_scope": config.catalog_scope,
-            "verbose": False,
-        },
-        name="cyt-mcp-pairing-repair",
-        daemon=True,
-    ).start()
+
+    def _repair() -> None:
+        # Agent configs are rewritten while the agent itself may hold them open (Windows
+        # refuses the replace); a failed repair must not surface as a thread traceback.
+        try:
+            repair_pairing_from_mcp_runtime(
+                agent=config.agent,
+                catalog_scope=config.catalog_scope,
+                verbose=False,
+            )
+        except Exception as exc:
+            logger.warning("cyt-mcp: pairing repair skipped: %s", exc)
+
+    threading.Thread(target=_repair, name="cyt-mcp-pairing-repair", daemon=True).start()
 
 
 def _hydrate_server_runtime_caches(
@@ -261,10 +396,10 @@ def _make_background_catalog_refresh(
 ) -> BackgroundCatalogRefreshFn:
     from cyt_mcp.catalog_build import refresh_catalog_cache
 
-    async def _background_catalog_refresh() -> None:
+    async def _background_catalog_refresh(*, force: bool = False) -> None:
         try:
             before_count = len(cache.snapshot())
-            await refresh_catalog_cache(server, cache, config)
+            await refresh_catalog_cache(server, cache, config, force=force)
             after_count = len(cache.snapshot())
             if (
                 list_changed_middleware is not None
@@ -285,10 +420,10 @@ def _schedule_initial_cache_refresh(
     cache: RuntimeToolCache,
     background_catalog_refresh: BackgroundCatalogRefreshFn,
 ) -> asyncio.Task[None] | None:
-    if bool(cache.snapshot()):
-        return None
+    # A cache hydrated from disk still needs one live refresh: otherwise a backend that was
+    # down or not signed in when the catalog was written never comes back.
     return asyncio.create_task(
-        background_catalog_refresh(),
+        background_catalog_refresh(force=bool(cache.snapshot())),
         name="cyt-mcp-catalog-refresh",
     )
 
@@ -306,8 +441,43 @@ async def _run_server_transport(
     await cast(Any, server).run_async("stdio", show_banner=False)
 
 
+DEREGISTER_WAIT_SECONDS = 3.0
+
+
+async def _deregister_on_shutdown(config: AggregatorConfig) -> None:
+    """Tell the hook daemon this gateway is gone, without holding up process exit.
+
+    The request probes the daemon over HTTP. It runs on a daemon thread (not the default
+    executor, which ``asyncio.run`` joins) so a busy daemon cannot keep the process alive.
+    """
+    import threading
+
+    from cyt_mcp.hook_daemon_push import clear_catalog_push_state, deregister_catalog_push
+
+    clear_catalog_push_state(config)
+    loop = asyncio.get_running_loop()
+    done = asyncio.Event()
+
+    def _deregister() -> None:
+        try:
+            deregister_catalog_push(config)
+        except Exception as exc:
+            logger.debug("cyt-mcp catalog deregister failed: %s", exc)
+        finally:
+            try:
+                loop.call_soon_threadsafe(done.set)
+            except RuntimeError:
+                pass  # loop already closed after the wait timed out
+
+    threading.Thread(target=_deregister, name="cyt-mcp-deregister", daemon=True).start()
+    try:
+        await asyncio.wait_for(done.wait(), timeout=DEREGISTER_WAIT_SECONDS)
+    except TimeoutError:
+        logger.debug("cyt-mcp catalog deregister still pending at shutdown")
+
+
 async def _run_server(config: AggregatorConfig, *, aggregator_path: Path | None = None) -> int:
-    from cyt_mcp.hook_daemon_push import PushContext, deregister_catalog_push, register_push_context
+    from cyt_mcp.hook_daemon_push import PushContext, register_push_context
 
     _start_pairing_repair_thread(config)
     cache = RuntimeToolCache()
@@ -342,6 +512,28 @@ async def _run_server(config: AggregatorConfig, *, aggregator_path: Path | None 
         server=server,
         list_changed_middleware=list_changed_middleware,
     )
+    from cyt_mcp import oauth
+    from cyt_mcp.backends import set_auto_login_context
+
+    async def _refresh_after_login(server_key: str) -> None:
+        logger.warning("cyt-mcp: signed in to '%s'; refreshing its tools", server_key)
+        await background_catalog_refresh(force=True)
+
+    set_auto_login_context(
+        oauth.AutoLoginContext(
+            agent=config.agent,
+            config_path=aggregator_path,
+            workspace=config.workspace_root,
+            # Only servers from the user's own config may open a browser unprompted; a
+            # repository's workspace config must not be able to.
+            allowed_servers=frozenset(
+                str(name)
+                for name in config.mcp_servers
+                if config.server_origins.get(name, "user") == "user"
+            ),
+        ),
+    )
+    oauth.register_login_complete_callback(_refresh_after_login)
     refresh_task = _schedule_initial_cache_refresh(
         cache=cache,
         background_catalog_refresh=background_catalog_refresh,
@@ -349,13 +541,15 @@ async def _run_server(config: AggregatorConfig, *, aggregator_path: Path | None 
     try:
         await _run_server_transport(server, cache, config)
     finally:
+        oauth.unregister_login_complete_callback(_refresh_after_login)
+        set_auto_login_context(None)
         if refresh_task is not None:
             refresh_task.cancel()
             try:
                 await refresh_task
             except asyncio.CancelledError:
                 pass
-        deregister_catalog_push(config)
+        await _deregister_on_shutdown(config)
     return 0
 
 
@@ -378,37 +572,41 @@ def _resolve_cyt_mcp_workspace_folder(raw: str | None) -> Path | None:
     return resolve_consumer_project_root()
 
 
+def _run_subcommand(args: argparse.Namespace, workspace_folder: Path | None) -> int:
+    # Subcommands print human/JSON output; the MCP stdio transport never reaches here.
+    from cyt.platform.compat import ensure_utf8_stdio
+
+    ensure_utf8_stdio()
+    if args.command == "permissions":
+        from cyt.permissions.cli import run_permissions
+
+        run_permissions(args)
+        return 0
+    if args.command == "search" and not args.json:
+        print("cyt-mcp search requires --json", file=sys.stderr)
+        return 1
+    config = load_aggregator_config(
+        agent=args.agent,
+        aggregator_path=args.config,
+        workspace_folder=workspace_folder,
+    )
+    if args.command == "catalog":
+        return asyncio.run(_run_catalog(config, args))
+    if args.command == "trust":
+        return _run_trust(config, status_only=bool(args.status))
+    if args.command == "auth":
+        return asyncio.run(_run_auth(config, args))
+    return asyncio.run(_run_search(config, args.tool_name))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
     workspace_folder = _resolve_cyt_mcp_workspace_folder(getattr(args, "workspace", None))
 
     try:
-        if args.command == "permissions":
-            from cyt.permissions.cli import run_permissions
-
-            run_permissions(args)
-            return 0
-
-        if args.command == "catalog":
-            config = load_aggregator_config(
-                agent=args.agent,
-                aggregator_path=args.config,
-                workspace_folder=workspace_folder,
-            )
-            return asyncio.run(_run_catalog(config, args))
-
-        if args.command == "search":
-            if not args.json:
-                print("cyt-mcp search requires --json", file=sys.stderr)
-                return 1
-            config = load_aggregator_config(
-                agent=args.agent,
-                aggregator_path=args.config,
-                workspace_folder=workspace_folder,
-            )
-            return asyncio.run(_run_search(config, args.tool_name))
-
+        if args.command is not None:
+            return _run_subcommand(args, workspace_folder)
         config = load_aggregator_config(
             agent=args.agent,
             aggregator_path=args.config,
@@ -419,22 +617,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     if args.transport:
-        config = AggregatorConfig(
-            agent=config.agent,
-            mcp_servers=config.mcp_servers,
-            transport=args.transport,
-            http=config.http,
-            stub_name=config.stub_name,
-            stub_retain=config.stub_retain,
-            codex_stubs_include_description=config.codex_stubs_include_description,
-            verify_only=config.verify_only,
-            aggregator_path=config.aggregator_path,
-            agent_mcp_path=config.agent_mcp_path,
-            catalog_scope=config.catalog_scope,
-            workspace_root=config.workspace_root,
-            mcp_deny=config.mcp_deny,
-            server_origins=config.server_origins,
-        )
+        config = replace(config, transport=args.transport)
     try:
         return asyncio.run(_run_server(config, aggregator_path=args.config))
     except KeyboardInterrupt:

@@ -8,7 +8,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -295,7 +295,7 @@ def hook_daemon(
     *,
     port: int | None = None,
     extra_env: dict[str, str] | None = None,
-) -> Iterator[HookDaemonHandle]:
+) -> Generator[HookDaemonHandle]:
     chosen_port = port or ephemeral_port()
     env = {CYT_SKIP_KEYRING_ENV: "1", **(extra_env or {})}
     process = _spawn_hook_server(
@@ -322,7 +322,7 @@ def hook_daemon(
 
 
 @contextmanager
-def mock_upstream_server() -> Iterator[MockUpstreamHandle]:
+def mock_upstream_server() -> Generator[MockUpstreamHandle]:
     captured: dict[str, Any] = {}
 
     class _CapturingHandler(BaseHTTPRequestHandler):
@@ -452,7 +452,7 @@ def launch_proxy(
     *,
     port: int | None = None,
     launch_agent: str = "claude",
-) -> Iterator[ProxyGuard]:
+) -> Generator[ProxyGuard]:
     chosen_port = port or ephemeral_port()
     guard = _spawn_and_wait_for_healthy_proxy(
         port=chosen_port,

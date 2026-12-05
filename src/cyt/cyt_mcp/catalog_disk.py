@@ -11,6 +11,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from cyt.platform.atomic import replace_with_retry
+
 logger = logging.getLogger(__name__)
 
 _CYT_MCP_CATALOG_CACHE_DIR = Path("~/.config/cyt/cache/cyt-mcp-catalog")
@@ -176,7 +178,7 @@ def write_disk_catalog(
                 json.dumps(envelope, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
-            tmp_path.replace(by_hash_path)
+            replace_with_retry(tmp_path, by_hash_path)
             replaced = True
         finally:
             if not replaced:
@@ -193,7 +195,7 @@ def write_disk_catalog(
     ref_replaced = False
     try:
         tmp_ref.write_text(json.dumps(ref_payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp_ref.replace(ref_path)
+        replace_with_retry(tmp_ref, ref_path)
         ref_replaced = True
     finally:
         if not ref_replaced:

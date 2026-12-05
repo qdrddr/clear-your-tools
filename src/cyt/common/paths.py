@@ -35,15 +35,21 @@ def is_default_user_cyt_db(db_path: str | Path, filename: str) -> bool:
     """True when *db_path* resolves to ``~/.config/cyt/<filename>``."""
     try:
         resolved = Path(db_path).expanduser().resolve()
-        expected = (user_home() / ".config" / "cyt" / filename).resolve()
+        expected = (Path("~/.config/cyt").expanduser() / filename).resolve()
     except OSError:
         return False
     return resolved == expected
 
 
 def user_home() -> Path:
-    """Return the user home directory, honoring ``HOME`` then ``USERPROFILE``."""
-    for key in ("HOME", "USERPROFILE"):
+    """Return the user home directory, matching ``Path.expanduser()`` on every OS.
+
+    Windows resolves ``~`` from ``USERPROFILE`` and ignores ``HOME`` (an MSYS2/Cygwin or
+    corporate ``HOME`` often points elsewhere), so ``HOME`` is honored first only on POSIX.
+    Otherwise CYT state would be split between two trees.
+    """
+    keys = ("USERPROFILE",) if is_windows() else ("HOME", "USERPROFILE")
+    for key in keys:
         raw = os.environ.get(key)
         if raw:
             return Path(raw)

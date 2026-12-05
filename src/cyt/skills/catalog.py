@@ -58,7 +58,7 @@ def _client_skills_cache_fingerprint(skills: list[dict[str, str]]) -> tuple[tupl
     rows: list[tuple[str, str]] = []
     for skill in skills:
         path = skill["path"]
-        content_hash = hashlib.sha256(skill["content"].encode("utf-8")).hexdigest()
+        content_hash = skill_content_sha256(skill["content"])
         rows.append((path, content_hash))
     return tuple(sorted(rows))
 
@@ -150,8 +150,18 @@ def doc_id_from_path(source_path: Path) -> str:
     return name.replace("/", "__").lower()
 
 
+def skill_content_sha256(data: str | bytes) -> str:
+    """SHA-256 of skill content with newlines normalized to LF.
+
+    Client payloads are read in text mode (CRLF and lone CR become LF) while config-dir
+    skills are hashed from file bytes; normalizing keeps both hashes equal for CRLF files.
+    """
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    return hashlib.sha256(raw.replace(b"\r\n", b"\n").replace(b"\r", b"\n")).hexdigest()
+
+
 def content_sha256_for_file(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return skill_content_sha256(path.read_bytes())
 
 
 def _index_params(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -701,7 +711,7 @@ def _build_registry_from_client_skills(
     for skill in client_skills:
         original_path = Path(skill["path"]).expanduser()
         content = skill["content"]
-        content_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        content_hash = skill_content_sha256(content)
         if content_hash in seen_content:
             continue
         seen_content.add(content_hash)
@@ -793,7 +803,7 @@ def _build_registry_from_config_dirs(
     index_params_hash = skills_index_params_fingerprint(cfg)
 
     seen_content: set[str] = set()
-    source_paths: list[str] = []
+    sources: list[dict[str, str]] = []
     source_by_hash: dict[str, Path] = {}
 
     for source_path in _walk_skill_md_files(expanded_dirs):
@@ -801,11 +811,13 @@ def _build_registry_from_config_dirs(
         if content_hash in seen_content:
             continue
         seen_content.add(content_hash)
-        source_paths.append(str(source_path))
+        # Hand the LF-normalized hash to the indexer: it would otherwise hash raw file bytes,
+        # and a CRLF checkout would get a different catalog entry than client-payload mode.
+        sources.append({"path": str(source_path), "content_sha256": content_hash})
         source_by_hash[content_hash] = source_path
 
     rust_refs = ensure_skills_registry(
-        source_paths,
+        sources,
         str(catalog_root),
         pageindex_config,
         pipeline,

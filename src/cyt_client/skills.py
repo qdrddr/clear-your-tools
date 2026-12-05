@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from cyt_client.agent import infer_harness_agent
+from cyt_client.agent_home import expand_agent_home_rel
 from cyt_client.paths import expand_home_path
 
 
@@ -145,7 +146,7 @@ def _fallback_skill_directories(data: dict[str, Any]) -> list[Path]:
     directories: list[Path] = []
     seen: set[Path] = set()
     for project_rel, home_rel in pairs:
-        for candidate in (cwd / project_rel, expand_home_path(home_rel)):
+        for candidate in (cwd / project_rel, expand_agent_home_rel(home_rel)):
             try:
                 resolved = candidate.resolve()
             except OSError:

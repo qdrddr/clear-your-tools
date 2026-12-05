@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal, TypeGuard
 from urllib.error import URLError
-from urllib.request import urlopen
 
 from cyt.launch.secrets import CYT_SKIP_KEYRING_ENV
+from cyt_client.transport import loopback_urlopen as urlopen
 
 LOCAL_HOST = "127.0.0.1"
 CYT_HEALTH_NAME = "cyt"
@@ -73,7 +73,7 @@ def _proxy_health(port: int) -> dict[str, Any] | None:
     url = f"http://{LOCAL_HOST}:{port}/health"
     try:
         with urlopen(url, timeout=HEALTH_TIMEOUT_SECONDS) as response:
-            code = response.getcode()
+            code = response.status
             if not isinstance(code, int) or code != 200:
                 return None
             payload = json.loads(response.read())
@@ -84,15 +84,20 @@ def _proxy_health(port: int) -> dict[str, Any] | None:
 
 def _health_ok(port: int) -> bool:
     payload = _proxy_health(port)
-    return _is_cyt_health(payload)
+    return is_cyt_health(payload)
 
 
-def _is_cyt_health(health: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
+def is_cyt_health(health: dict[str, Any] | None) -> TypeGuard[dict[str, Any]]:
+    """True when a ``/health`` payload identifies a CYT server."""
     return (
         isinstance(health, dict)
         and health.get("status") == "ok"
         and health.get("name") == CYT_HEALTH_NAME
     )
+
+
+# Backward-compatible private name (still imported by older call sites).
+_is_cyt_health = is_cyt_health
 
 
 def _health_has_endpoint(health: dict[str, Any], endpoint: str) -> bool:
@@ -120,7 +125,7 @@ def _is_reusable_cyt_proxy(
     debug: bool,
     debug_dry_run: bool,
 ) -> TypeGuard[dict[str, Any]]:
-    if not _is_cyt_health(health):
+    if not is_cyt_health(health):
         return False
     if not _health_has_endpoint(health, endpoint):
         return False
@@ -131,6 +136,23 @@ def _is_reusable_cyt_proxy(
     ):
         return False
     return True
+
+
+def _listener_is_trusted(port: int) -> bool:
+    """False when the listener on *port* runs as a different OS user.
+
+    ``/health`` alone proves nothing: on a shared machine another user can bind the port and
+    imitate it to receive the agent's credentials and prompts.
+    """
+    from cyt.proxy.listener_owner import listener_owned_by_current_user
+
+    if listener_owned_by_current_user(port) is not False:
+        return True
+    print(
+        f"Port {port} answers as a cyt proxy but belongs to another user; not reusing it.",
+        file=sys.stderr,
+    )
+    return False
 
 
 def is_port_in_use(port: int) -> bool:
@@ -154,11 +176,15 @@ def _evaluate_launch_port(
 ) -> LaunchPortAction:
     if is_port_in_use(port):
         health = _proxy_health(port)
-        if allow_reuse and _is_reusable_cyt_proxy(
-            health,
-            endpoint=required_endpoint,
-            debug=debug,
-            debug_dry_run=debug_dry_run,
+        if (
+            allow_reuse
+            and _is_reusable_cyt_proxy(
+                health,
+                endpoint=required_endpoint,
+                debug=debug,
+                debug_dry_run=debug_dry_run,
+            )
+            and _listener_is_trusted(port)
         ):
             return "reuse"
         return "skip"
@@ -385,7 +411,7 @@ def ensure_proxy(
 def require_healthy_proxy(*, port: int, debug: bool = False, debug_dry_run: bool = False) -> None:
     """Fail fast when the reverse proxy is not accepting requests."""
     health = _proxy_health(port)
-    if not _is_cyt_health(health):
+    if not is_cyt_health(health):
         raise SystemExit(
             f"cyt proxy is not healthy on http://{LOCAL_HOST}:{port}/health. "
             "Check for a stale process on that port or retry launch.",

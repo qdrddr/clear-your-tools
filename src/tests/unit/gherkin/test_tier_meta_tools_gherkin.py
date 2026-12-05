@@ -95,6 +95,8 @@ def given_meta_tools_fixture(gherkin_context: GherkinContext) -> None:
 
 @when("tools are filtered for tier tracking with a backend tool present")
 def when_filter_for_tier_tracking(gherkin_context: GherkinContext, tmp_path: Path) -> None:
+    # Earlier scenarios register usr-layer catalogs; drop them so they do not narrow tracking.
+    reset_catalog_state()
     pack = materialize_capture_pack(tmp_path)
     meta_tools = gherkin_context.payload["meta_tools"]
     tools = [{"name": "semble_search", "cyt_catalog_source": "cyt_mcp"}]

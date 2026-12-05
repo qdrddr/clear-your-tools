@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import time
@@ -10,7 +11,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 from urllib.error import URLError
-from urllib.request import urlopen
+
+from cyt_client.listener_owner import OWNER_CHECK_ENV, listener_owned_by_current_user_cached
+from cyt_client.transport import loopback_urlopen as urlopen
+
+logger = logging.getLogger(__name__)
 
 LOCAL_HOST = "127.0.0.1"
 DEFAULT_PORT = 8834
@@ -27,6 +32,7 @@ LEGACY_HOOK_DAEMON_PIDFILE = Path("~/.config/cyt/hook-daemon.json").expanduser()
 OWNER_HOOK_DAEMON = "cyt-hook-daemon"
 
 _last_live_hook_url: tuple[str, float] | None = None
+_owner_notices: set[tuple[int, bool | None]] = set()
 
 
 def clear_hook_url_cache() -> None:
@@ -43,7 +49,7 @@ def fetch_cyt_health(port: int) -> dict[str, Any] | None:
     url = f"http://{LOCAL_HOST}:{port}/health"
     try:
         with urlopen(url, timeout=HEALTH_TIMEOUT_SECONDS) as response:
-            code = response.getcode()
+            code = response.status
             if not isinstance(code, int) or code != 200:
                 return None
             payload = json.loads(response.read())
@@ -61,8 +67,34 @@ def is_hook_server(health: dict[str, Any] | None) -> bool:
     )
 
 
+def listener_is_trusted(port: int) -> bool:
+    """False when the listener on ``127.0.0.1:port`` runs as another OS user.
+
+    ``/health`` is easy to imitate, and hook payloads carry prompts and tool arguments. When
+    ownership cannot be determined (tool missing, unsupported platform) the listener is
+    trusted, so single-user setups keep working; that is logged once per port.
+    """
+    owned = listener_owned_by_current_user_cached(port)
+    if owned is True:
+        return True
+    notice = (port, owned)
+    if notice not in _owner_notices:
+        _owner_notices.add(notice)
+        if owned is False:
+            logger.warning(
+                "cyt-client: port %s answers as a cyt hook server but belongs to another "
+                "user; not sending hook payloads to it (set %s=0 if that is expected, "
+                "e.g. a port published by a container)",
+                port,
+                OWNER_CHECK_ENV,
+            )
+        else:
+            logger.debug("cyt-client: could not determine who owns port %s; trusting it", port)
+    return owned is None
+
+
 def _is_hook_server_on_port(port: int) -> bool:
-    return is_hook_server(fetch_cyt_health(port))
+    return is_hook_server(fetch_cyt_health(port)) and listener_is_trusted(port)
 
 
 def _probe_hook_ports_parallel(ports: list[int]) -> int | None:
@@ -219,7 +251,7 @@ def _hook_url_is_live(url: str) -> bool:
     port = _port_from_hook_url(url)
     if port is None:
         return False
-    live = is_hook_server(fetch_cyt_health(port))
+    live = is_hook_server(fetch_cyt_health(port)) and listener_is_trusted(port)
     if live:
         _last_live_hook_url = (url, now)
     return live

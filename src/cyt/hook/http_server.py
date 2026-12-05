@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import json
 import logging
 import os
+import signal
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from starlette.background import BackgroundTask
 from starlette.requests import Request
 from starlette.responses import JSONResponse, PlainTextResponse, Response
 
@@ -15,6 +20,11 @@ from cyt.config import (
     inject_via_for_agent,
     load_config,
     verify_only_mode,
+)
+from cyt.hook.daemon_client import (
+    HOOK_SHUTDOWN_TOKEN_ENV,
+    HOOK_SHUTDOWN_TOKEN_HEADER,
+    SHUTDOWN_ACCEPTED_STATUS,
 )
 from cyt.pruners.remote import PrunerSettingsCache
 from cyt.skills.cli import HookRunResult, run_hook_payload
@@ -24,6 +34,30 @@ from cyt.skills.hook_quiet import configure_hook_quiet
 logger = logging.getLogger(__name__)
 
 HOOK_DEBUG_HEADER = "X-CYT-Hook-Debug"
+# Delay between answering ``/hook/shutdown`` and starting the server's graceful exit.
+_SHUTDOWN_DELAY_SECONDS = 0.05
+
+
+def _take_shutdown_token_from_env() -> str | None:
+    """Read the daemon's shutdown token and drop it so child processes do not inherit it."""
+    token = os.environ.pop(HOOK_SHUTDOWN_TOKEN_ENV, "").strip()
+    return token or None
+
+
+_shutdown_token: str | None = _take_shutdown_token_from_env()
+
+
+def set_shutdown_token(token: str | None) -> None:
+    """Install the token that authorizes ``POST /hook/shutdown`` (``None`` disables it)."""
+    global _shutdown_token
+    _shutdown_token = token or None
+
+
+def _expected_shutdown_token() -> str | None:
+    global _shutdown_token
+    if _shutdown_token is None:
+        _shutdown_token = _take_shutdown_token_from_env()
+    return _shutdown_token
 
 
 def _hook_debug_enabled(request: Request) -> bool:
@@ -39,6 +73,17 @@ def _session_log_path_from_payload(payload: dict[str, Any], agent: str) -> Path 
 
 
 async def _run_verify_session_log(
+    payload: dict[str, Any],
+    config: dict[str, Any],
+    *,
+    agent: str,
+) -> list[dict[str, Any]]:
+    # The blocking catalog read sleep-polls for a registry push that arrives through
+    # /hook/catalog/register on this same event loop, so it must run in a worker thread.
+    return await asyncio.to_thread(_verify_session_log_sync, payload, config, agent=agent)
+
+
+def _verify_session_log_sync(
     payload: dict[str, Any],
     config: dict[str, Any],
     *,
@@ -77,6 +122,8 @@ async def _read_hook_connect_payload(
         body = await request.body()
         if not body.strip():
             return PlainTextResponse("", status_code=200)
+        if not _is_json_request(request):
+            return _unsupported_media_type_response()
         payload_raw = json.loads(body)
         if not isinstance(payload_raw, dict):
             return JSONResponse({"error": "hook payload must be a JSON object"}, status_code=400)
@@ -137,16 +184,43 @@ def _is_localhost_request(request: Request) -> bool:
     return host in {"127.0.0.1", "::1", "localhost"}
 
 
-async def hook_catalog_register(request: Request) -> Response:
+def _is_json_request(request: Request) -> bool:
+    """True when the body is declared as JSON.
+
+    A cross-site browser form or ``text/plain`` POST needs no CORS preflight; requiring a JSON
+    content type (which does need one) keeps web pages from driving the hook endpoints.
+    """
+    media_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    return media_type == "application/json" or media_type.endswith("+json")
+
+
+def _forbidden_response() -> JSONResponse:
+    return JSONResponse({"error": "forbidden"}, status_code=403)
+
+
+def _unsupported_media_type_response() -> JSONResponse:
+    return JSONResponse({"error": "Content-Type must be application/json"}, status_code=415)
+
+
+async def _read_local_json_object(request: Request) -> dict[str, Any] | Response:
+    """Return the JSON object body of a loopback request, or the error response to send."""
     if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return _forbidden_response()
+    if not _is_json_request(request):
+        return _unsupported_media_type_response()
     try:
-        body = await request.body()
-        payload = json.loads(body)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-    except json.JSONDecodeError:
+        payload = json.loads(await request.body())
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
+    return payload
+
+
+async def hook_catalog_register(request: Request) -> Response:
+    payload = await _read_local_json_object(request)
+    if isinstance(payload, Response):
+        return payload
 
     from cyt.hook.catalog_registry import RegisterStatus, register_catalog
 
@@ -170,15 +244,9 @@ async def hook_catalog_register(request: Request) -> Response:
 
 
 async def hook_catalog_deregister(request: Request) -> Response:
-    if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        body = await request.body()
-        payload = json.loads(body)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-    except json.JSONDecodeError:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    payload = await _read_local_json_object(request)
+    if isinstance(payload, Response):
+        return payload
 
     from cyt.hook.catalog_registry import deregister_catalog
 
@@ -188,29 +256,31 @@ async def hook_catalog_deregister(request: Request) -> Response:
 
 async def hook_catalog_status(request: Request) -> Response:
     if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
+        return _forbidden_response()
     from cyt.hook.catalog_registry import list_catalog_registrations
 
     return JSONResponse({"registrations": list_catalog_registrations()})
 
 
 async def hook_tool_examples_record(request: Request) -> Response:
-    if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        body = await request.body()
-        payload = json.loads(body)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-    except json.JSONDecodeError:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    payload = await _read_local_json_object(request)
+    if isinstance(payload, Response):
+        return payload
+    base_config: dict[str, Any] | None = getattr(request.app.state, "cyt_config", None)
+    # Config resolution, MCP config reads and the SQLite capture all block: use a thread.
+    return await asyncio.to_thread(_tool_examples_record_sync, payload, base_config)
 
+
+def _tool_examples_record_sync(
+    payload: dict[str, Any],
+    base_config: dict[str, Any] | None,
+) -> Response:
     workspace_raw = payload.get("workspace_root")
     workspace: Path | None = None
     if isinstance(workspace_raw, str) and workspace_raw.strip():
-        workspace = Path(os.path.expanduser(workspace_raw.strip()))  # noqa: ASYNC240
+        workspace = Path(os.path.expanduser(workspace_raw.strip()))
 
-    config: dict[str, Any] = getattr(request.app.state, "cyt_config", None) or load_config()
+    config: dict[str, Any] = base_config or load_config()
     from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
 
     if workspace is not None:
@@ -389,43 +459,38 @@ def _tier_feedback_skill_used(
 
 
 async def hook_tier_feedback(request: Request) -> Response:
-    if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        body = await request.body()
-        payload = json.loads(body)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-    except json.JSONDecodeError:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    payload = await _read_local_json_object(request)
+    if isinstance(payload, Response):
+        return payload
 
-    event = payload.get("event")
-    if event not in {"tool_used", "skill_used"}:
+    if payload.get("event") not in {"tool_used", "skill_used"}:
         return JSONResponse({"error": "unsupported event"}, status_code=400)
 
-    config: dict[str, Any] = getattr(request.app.state, "cyt_config", None) or load_config()
-    config, workspace = _resolve_tier_feedback_context(payload, config)
+    base_config: dict[str, Any] | None = getattr(request.app.state, "cyt_config", None)
+    # Tier and tool-example stores are SQLite with a long busy timeout: use a thread.
+    return await asyncio.to_thread(_tier_feedback_sync, payload, base_config)
+
+
+def _tier_feedback_sync(
+    payload: dict[str, Any],
+    base_config: dict[str, Any] | None,
+) -> Response:
+    config, workspace = _resolve_tier_feedback_context(payload, base_config or load_config())
 
     from cyt.tiers.config import resolve_tier_project
 
     if resolve_tier_project(workspace=workspace) is None:
         return PlainTextResponse("", status_code=204)
 
-    if event == "tool_used":
+    if payload.get("event") == "tool_used":
         return _tier_feedback_tool_used(payload, config=config, workspace=workspace)
     return _tier_feedback_skill_used(payload, config=config, workspace=workspace)
 
 
 async def hook_permissions_changed(request: Request) -> Response:
-    if not _is_localhost_request(request):
-        return JSONResponse({"error": "forbidden"}, status_code=403)
-    try:
-        body = await request.body()
-        payload = json.loads(body)
-        if not isinstance(payload, dict):
-            return JSONResponse({"error": "payload must be a JSON object"}, status_code=400)
-    except json.JSONDecodeError:
-        return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+    payload = await _read_local_json_object(request)
+    if isinstance(payload, Response):
+        return payload
 
     from cyt.hook.catalog_registry import normalize_registry_workspace_path
     from cyt.hook.permissions_react import react_to_permissions_changed
@@ -436,12 +501,54 @@ async def hook_permissions_changed(request: Request) -> Response:
         return JSONResponse({"error": "invalid workspace_root"}, status_code=400)
     agent = str(payload.get("agent") or "cursor").strip().lower() or "cursor"
     revision = bump_permissions_revision(agent, workspace_root)
-    react_to_permissions_changed(agent=agent, workspace_root=workspace_root)
+    await asyncio.to_thread(
+        react_to_permissions_changed,
+        agent=agent,
+        workspace_root=workspace_root,
+    )
     return JSONResponse({"status": "ok", "permissions_revision": revision}, status_code=200)
+
+
+def _raise_exit_signal() -> None:
+    # uvicorn handles SIGINT by setting ``should_exit``: in-flight requests finish, lifespan
+    # shutdown and atexit handlers (tier flush, pid.json cleanup) run. This is the only
+    # graceful stop on Windows, where a windowless daemon cannot receive console signals.
+    signal.raise_signal(signal.SIGINT)
+
+
+async def _request_server_exit(app: object) -> None:
+    # A server runner may install ``app.state.request_shutdown`` (e.g. setting uvicorn's
+    # ``should_exit`` directly); otherwise fall back to the SIGINT uvicorn already handles.
+    state = getattr(app, "state", None)
+    request_exit: Callable[[], None] | None = getattr(state, "request_shutdown", None)
+    if callable(request_exit):
+        request_exit()
+        return
+    asyncio.get_running_loop().call_later(_SHUTDOWN_DELAY_SECONDS, _raise_exit_signal)
+
+
+async def hook_shutdown(request: Request) -> Response:
+    """Shut the server down gracefully (loopback only, token from the daemon's pid.json)."""
+    if not _is_localhost_request(request):
+        return _forbidden_response()
+    expected = _expected_shutdown_token()
+    supplied = request.headers.get(HOOK_SHUTDOWN_TOKEN_HEADER, "")
+    if expected is None or not hmac.compare_digest(supplied.encode(), expected.encode()):
+        return _forbidden_response()
+    logger.info("hook daemon: graceful shutdown requested")
+    return JSONResponse(
+        {"status": SHUTDOWN_ACCEPTED_STATUS},
+        background=BackgroundTask(_request_server_exit, request.app),
+    )
 
 
 async def hook_connect(request: Request) -> Response:
     """Run hook injection or verify-only connect for JSON body."""
+    if not _is_localhost_request(request):
+        return _forbidden_response()
+    if HOOK_SHUTDOWN_TOKEN_HEADER in request.headers:
+        # Servers whose app does not route /hook/shutdown take the control header here.
+        return await hook_shutdown(request)
     configure_hook_quiet()
     parsed = await _read_hook_connect_payload(request)
     if isinstance(parsed, Response):
@@ -502,8 +609,6 @@ async def _run_hook_in_thread(
     debug: bool = False,
     pruner_settings: PrunerSettingsCache | None = None,
 ) -> HookRunResult:
-    import asyncio
-
     return await asyncio.to_thread(
         run_hook_payload,
         payload,

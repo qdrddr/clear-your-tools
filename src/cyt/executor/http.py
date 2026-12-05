@@ -32,6 +32,7 @@ from cyt.executor.runtime import (
     tools_hook_executor_url,
     uses_executor_tool_catalog,
 )
+from cyt.proxy.tls_trust import httpx_verify
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +198,11 @@ async def _fetch_list_async(
 ) -> list[tuple[str, str | None, dict[str, Any]]]:
     headers = _auth_headers(token)
     timeout = httpx.Timeout(60.0, connect=10.0)
-    async with httpx.AsyncClient(headers=headers, timeout=timeout) as client:
+    async with httpx.AsyncClient(
+        headers=headers,
+        timeout=timeout,
+        verify=httpx_verify(),
+    ) as client:
         response = await client.get(
             f"{base_url}{_LIST_PATH}",
             params={"includeBlocked": "false"},
@@ -265,7 +270,12 @@ async def _fetch_schemas_async(
     headers = _auth_headers(token)
     timeout = httpx.Timeout(60.0, connect=10.0)
     semaphore = asyncio.Semaphore(max(1, concurrency))
-    async with httpx.AsyncClient(base_url=base_url, headers=headers, timeout=timeout) as client:
+    async with httpx.AsyncClient(
+        base_url=base_url,
+        headers=headers,
+        timeout=timeout,
+        verify=httpx_verify(),
+    ) as client:
         tasks = [
             _fetch_schema_async(client, address=address, semaphore=semaphore)
             for address in addresses

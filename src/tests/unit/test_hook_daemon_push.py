@@ -17,7 +17,6 @@ from cyt_mcp.config import (
 )
 from cyt_mcp.config_holder import ConfigHolder
 from cyt_mcp.hook_daemon_push import (
-    _RETRY_DELAYS_SECONDS,
     PushContext,
     _build_register_payload,
     _can_push_to_registry,
@@ -279,27 +278,21 @@ def test_push_once_hash_only_404_triggers_full_resend(tmp_path: Path) -> None:
     assert "tools" in calls[1]
 
 
-def test_push_sync_with_retry_uses_backoff_delays(tmp_path: Path) -> None:
+def test_schedule_catalog_push_without_event_loop_starts_no_thread(tmp_path: Path) -> None:
+    """A push reloads permissions and notifies sessions on the server loop; with no loop
+    running it must do nothing instead of driving them from a second loop on a thread."""
     cache = RuntimeToolCache()
     cache.replace([{"name": "tool_c", "inputSchema": {"type": "object"}}])
     config = _config(workspace_root=tmp_path)
-    attempts = {"count": 0}
-    sleeps: list[float] = []
-
-    def fake_push_once(_config: AggregatorConfig, _cache: RuntimeToolCache) -> tuple[bool, int]:
-        attempts["count"] += 1
-        return (attempts["count"] >= 3, 0)
 
     with (
-        patch("cyt_mcp.hook_daemon_push._push_once", side_effect=fake_push_once),
-        patch("time.sleep", side_effect=lambda delay: sleeps.append(delay)),
+        patch("cyt_mcp.hook_daemon_push._push_once") as push_once,
+        patch("cyt_mcp.hook_daemon_push.threading.Thread") as thread,
     ):
-        from cyt_mcp.hook_daemon_push import _push_sync_with_retry
+        schedule_catalog_push(cache, config)
 
-        _push_sync_with_retry(config, cache)
-
-    assert attempts["count"] == 3
-    assert sleeps == [_RETRY_DELAYS_SECONDS[0], _RETRY_DELAYS_SECONDS[1]]
+    thread.assert_not_called()
+    push_once.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -422,53 +415,3 @@ async def test_maybe_reload_permissions_notifies_when_deny_changes_without_hash_
 
     assert config_holder.reload_calls == 1
     middleware.notify_all_sessions.assert_awaited_once()
-
-
-def test_sync_push_notifies_on_deny_only_change(tmp_path: Path) -> None:
-    config = _config(workspace_root=tmp_path)
-    key = _instance_key(config)
-    _last_permissions_revision.clear()
-
-    cache = RuntimeToolCache()
-    cache.replace([{"name": "hedl_batch", "inputSchema": {"type": "object"}}])
-
-    holder = _TrackingConfigHolder(config)
-    middleware = MagicMock()
-    middleware.notify_all_sessions = AsyncMock()
-
-    context = PushContext(
-        config_holder=holder,
-        cache=cache,
-        server=MagicMock(),
-        list_changed_middleware=middleware,
-    )
-    from cyt_mcp import hook_daemon_push as push_mod
-
-    push_mod._push_contexts[key] = context
-    push_mod._last_permissions_revision[key] = 0
-
-    async def noop_refresh(
-        _server: object,
-        runtime_cache: RuntimeToolCache,
-        _config: object,
-        *,
-        skip_push: bool = False,
-    ) -> None:
-        del _server, runtime_cache, _config, skip_push
-
-    def fake_push_once(_config: AggregatorConfig, _cache: RuntimeToolCache) -> tuple[bool, int]:
-        return True, 1
-
-    with (
-        patch.object(push_mod, "_push_once", side_effect=fake_push_once),
-        patch("cyt_mcp.catalog_build.refresh_catalog_cache", side_effect=noop_refresh),
-        patch.object(
-            push_mod,
-            "notify_all_sessions_list_changed",
-            new=AsyncMock(),
-        ) as notify,
-    ):
-        push_mod._push_sync_with_retry(config, cache)
-
-    assert holder.reload_calls == 1
-    notify.assert_awaited_once_with(middleware)

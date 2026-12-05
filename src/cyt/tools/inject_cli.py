@@ -484,6 +484,7 @@ def _emit_preview_json(
 
 
 def run_inject_preview(args: argparse.Namespace) -> int:
+    _ensure_utf8_stdio()
     from cyt.tools.master_catalog import get_master_tool_catalog
 
     workspace = (args.workspace or Path.cwd()).resolve()
@@ -580,3 +581,21 @@ def main(argv: list[str] | None = None) -> int:
     _add_preview_arguments(preview)
     args = parser.parse_args(argv)
     return run_inject_preview(args)
+
+
+def _ensure_utf8_stdio() -> None:
+    """Switch piped/redirected stdout and stderr to UTF-8.
+
+    On Windows a pipe or file gets the ANSI code page (cp1252), so tool descriptions with
+    arrows, emoji or CJK raised ``UnicodeEncodeError``; consoles and POSIX UTF-8 locales
+    are already fine and stay untouched.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        encoding = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        reconfigure = getattr(stream, "reconfigure", None)
+        if encoding == "utf8" or reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="backslashreplace")
+        except (OSError, ValueError):
+            continue

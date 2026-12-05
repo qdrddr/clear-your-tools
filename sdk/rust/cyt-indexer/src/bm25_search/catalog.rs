@@ -8,7 +8,11 @@ use super::config::{self, expand_index_dir};
 use super::normalize::{NormalizeMode, normalize_scores};
 use super::tantivy_score;
 
-const FINGERPRINT_VERSION: &str = "v3-unified-analyzer";
+// v4: Tantivy 0.27 stems with frostem (current Snowball English) instead of
+// rust-stemmers, so terms in indexes written by older builds no longer match
+// analyzed queries (e.g. "added" -> "add", was "ad"). Bumping the version keys
+// new on-disk indexes apart from stale ones.
+const FINGERPRINT_VERSION: &str = "v4-frostem-analyzer";
 
 #[derive(Debug, Clone)]
 pub struct CatalogDocument {

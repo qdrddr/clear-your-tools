@@ -87,19 +87,44 @@ pub fn disk_available(path: &Path) -> bool {
     false
 }
 
+/// Attempts before giving up on finding an unused probe name.
+const WRITE_PROBE_ATTEMPTS: u32 = 4;
+
+static WRITE_PROBE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Probe file name unique to this process, call, and instant.
+///
+/// With a fixed name, one leftover probe (crash between create and remove, or a
+/// failed delete) reported the directory as unwritable forever, and concurrent
+/// probes collided.
+fn write_probe_name() -> String {
+    let seq = WRITE_PROBE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.subsec_nanos());
+    format!(".cyt_write_probe.{}.{seq}.{nanos}", std::process::id())
+}
+
 fn is_writable_dir(path: &Path) -> bool {
-    let probe = path.join(".cyt_write_probe");
-    match std::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&probe)
-    {
-        Ok(_) => {
-            let _ = std::fs::remove_file(probe);
-            true
+    for _ in 0..WRITE_PROBE_ATTEMPTS {
+        let probe = path.join(write_probe_name());
+        match std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&probe)
+        {
+            Ok(file) => {
+                // Close the handle before deleting the probe.
+                drop(file);
+                let _ = std::fs::remove_file(&probe);
+                return true;
+            }
+            // A name collision says nothing about writability: try a fresh name.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return false,
         }
-        Err(_) => false,
     }
+    false
 }
 
 #[must_use]

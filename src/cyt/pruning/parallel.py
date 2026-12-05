@@ -6,15 +6,23 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import TypeVar
 
-from cyt.pruning.context import MAX_PRUNE_BATCH_WORKERS
+from cyt.config import max_prune_batch_workers
 
 T = TypeVar("T")
+
+
+def _default_max_workers() -> int:
+    """Worker cap from the current config (re-read per call so daemon edits apply)."""
+    try:
+        return max_prune_batch_workers()
+    except OSError:
+        return max_prune_batch_workers({})
 
 
 def run_parallel[T](
     work: Mapping[str, Callable[[], T]],
     *,
-    max_workers: int = MAX_PRUNE_BATCH_WORKERS,
+    max_workers: int | None = None,
     thread_name_prefix: str = "cyt-prune",
 ) -> dict[str, T]:
     """Run callables concurrently; preserve keys; propagate the first exception."""
@@ -24,7 +32,8 @@ def run_parallel[T](
         key, fn = next(iter(work.items()))
         return {key: fn()}
 
-    worker_count = min(max_workers, len(work))
+    cap = max_workers if max_workers is not None else _default_max_workers()
+    worker_count = max(1, min(cap, len(work)))
     results: dict[str, T] = {}
     errors: list[BaseException] = []
 

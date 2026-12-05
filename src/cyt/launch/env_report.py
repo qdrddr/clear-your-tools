@@ -11,6 +11,7 @@ from cyt.launch.agent_credentials import AgentAuthBinding
 from cyt.launch.config import codex_env_key_name
 from cyt.launch.proxy_guard import LOCAL_HOST
 from cyt.launch.upstream import AgentName, direct_upstream_base_url
+from cyt.platform.compat import is_windows
 
 AgentRecipe = Literal["claude", "codex", "cursor"]
 
@@ -48,10 +49,51 @@ def _server_summary_lines(
     return lines
 
 
+# Recipes are copy-paste snippets: POSIX shell syntax, or PowerShell on Windows.
+
+
+def _env_placeholder_line(name: str, source: str) -> str:
+    """Line that sets *name* to a value the user fills in."""
+    if is_windows():
+        return f'$env:{name} = "..."  # {source}'
+    return f"export {name}=...  # {source}"
+
+
+def _env_literal_line(name: str, value: str) -> str:
+    if is_windows():
+        return f'$env:{name} = "{value}"'
+    return f'export {name}="{value}"'
+
+
+def _env_copy_line(name: str, from_name: str) -> str:
+    """Line that sets *name* from another environment variable."""
+    if is_windows():
+        return f"$env:{name} = $env:{from_name}"
+    return f'export {name}="${from_name}"'
+
+
+def _curl_command() -> str:
+    # Windows PowerShell 5.1 aliases ``curl`` to Invoke-WebRequest.
+    return "curl.exe" if is_windows() else "curl"
+
+
+def _line_continuation() -> str:
+    return " `" if is_windows() else " \\"
+
+
+def _codex_override_arg(value: str, *, posix_quote: bool = True) -> str:
+    """Quote a Codex ``-c key="value"`` TOML override for the recipe's shell."""
+    if is_windows():
+        # TOML literal strings avoid embedded double quotes, which Windows PowerShell 5.1
+        # drops when passing arguments to native commands.
+        return '"' + value.replace('"', "'") + '"'
+    return f"'{value}'" if posix_quote else value
+
+
 def _credential_export_lines(credential_sources: dict[str, str]) -> list[str]:
     lines: list[str] = []
     for name, source in sorted(credential_sources.items()):
-        lines.append(f"export {name}=...  # {source}")
+        lines.append(_env_placeholder_line(name, source))
     return lines
 
 
@@ -100,7 +142,7 @@ def _proxy_recipe_lines(
         if debug_strict:
             proxy_cmd += " --debug-strict"
     lines.append(proxy_cmd)
-    lines.append(f"curl -s http://{LOCAL_HOST}:{port}/health")
+    lines.append(f"{_curl_command()} -s http://{LOCAL_HOST}:{port}/health")
     if endpoint is not None:
         lines.append(f"# Proxy endpoint: http://{LOCAL_HOST}:{port}/{endpoint}")
     return lines
@@ -116,7 +158,7 @@ def _hook_recipe_lines(
     if config_path is not None:
         hook_cmd += f" --config {config_path}"
     lines.append(hook_cmd)
-    lines.append(f"curl -s http://{LOCAL_HOST}:{port}/health")
+    lines.append(f"{_curl_command()} -s http://{LOCAL_HOST}:{port}/health")
     lines.append("# Agent LLM traffic uses the configured upstream directly (no reverse proxy)")
     return lines
 
@@ -138,19 +180,21 @@ def _claude_recipe_lines(
         return lines
 
     if auth_binding is not None:
-        lines.append(f"export {auth_binding.agent_env_var}=...  # {auth_binding.source}")
-        lines.append('export ANTHROPIC_API_KEY=""')
+        lines.append(_env_placeholder_line(auth_binding.agent_env_var, auth_binding.source))
+        lines.append(_env_literal_line("ANTHROPIC_API_KEY", ""))
     elif key_var_name:
-        lines.append('export ANTHROPIC_API_KEY=""')
-        lines.append(f'export ANTHROPIC_AUTH_TOKEN="${key_var_name}"')
+        lines.append(_env_literal_line("ANTHROPIC_API_KEY", ""))
+        lines.append(_env_copy_line("ANTHROPIC_AUTH_TOKEN", key_var_name))
     else:
-        lines.append('export ANTHROPIC_AUTH_TOKEN="$ANTHROPIC_API_KEY"')
+        lines.append(_env_copy_line("ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"))
 
     if switch_provider and config is not None:
         base_url = direct_upstream_base_url(config, endpoint)
-        lines.append(f'export ANTHROPIC_BASE_URL="{base_url}"')
+        lines.append(_env_literal_line("ANTHROPIC_BASE_URL", base_url))
     else:
-        lines.append(f'export ANTHROPIC_BASE_URL="http://{LOCAL_HOST}:{port}/{endpoint}"')
+        lines.append(
+            _env_literal_line("ANTHROPIC_BASE_URL", f"http://{LOCAL_HOST}:{port}/{endpoint}"),
+        )
     lines.append('claude --model haiku -p "say hi"')
     return lines
 
@@ -171,8 +215,9 @@ def _codex_recipe_lines(
         lines = ["# Manual Codex recipe"]
         launch_args = hook_mode_codex_launch_args()
         if launch_args:
-            lines.append("codex -m gpt-5.4-mini \\")
-            lines.append(f"  {launch_args[0]} {launch_args[1]}")
+            lines.append(f"codex -m gpt-5.4-mini{_line_continuation()}")
+            override = _codex_override_arg(launch_args[1], posix_quote=False)
+            lines.append(f"  {launch_args[0]} {override}")
         else:
             lines.append("codex -m gpt-5.4-mini")
         lines.append("# Uses existing Codex provider/auth; CYT injects via hooks only")
@@ -189,24 +234,31 @@ def _codex_recipe_lines(
         )
         lines = [
             "# Manual Codex recipe (--switch-provider)",
-            f"export {env_key}=...  # {source}",
-            "codex -m gpt-5.4-mini \\",
+            _env_placeholder_line(env_key, source),
+            f"codex -m gpt-5.4-mini{_line_continuation()}",
         ]
         for index in range(0, len(args), 2):
-            suffix = " \\" if index + 2 < len(args) else ""
-            lines.append(f"  {args[index]} {args[index + 1]}{suffix}")
+            suffix = _line_continuation() if index + 2 < len(args) else ""
+            override = _codex_override_arg(args[index + 1], posix_quote=False)
+            lines.append(f"  {args[index]} {override}{suffix}")
         return lines
 
     base_url = f"http://127.0.0.1:{port}/{endpoint}/v1"
-    return [
+    overrides = (
+        'model_provider="cyt"',
+        f'model_providers.cyt.base_url="{base_url}"',
+        'model_providers.cyt.wire_api="responses"',
+        f'model_providers.cyt.env_key="{env_key}"',
+    )
+    lines = [
         "# Manual Codex recipe",
-        f"export {env_key}=...  # {source}",
-        "codex -m gpt-5.4-mini \\",
-        "  -c 'model_provider=\"cyt\"' \\",
-        f"  -c 'model_providers.cyt.base_url=\"{base_url}\"' \\",
-        "  -c 'model_providers.cyt.wire_api=\"responses\"' \\",
-        f"  -c 'model_providers.cyt.env_key=\"{env_key}\"'",
+        _env_placeholder_line(env_key, source),
+        f"codex -m gpt-5.4-mini{_line_continuation()}",
     ]
+    for index, override in enumerate(overrides):
+        suffix = _line_continuation() if index + 1 < len(overrides) else ""
+        lines.append(f"  -c {_codex_override_arg(override)}{suffix}")
+    return lines
 
 
 def _injection_path_lines(config: dict[str, Any]) -> list[str]:

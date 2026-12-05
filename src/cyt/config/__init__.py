@@ -9,12 +9,13 @@ import json
 import logging
 import os
 import re
+import stat
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import yaml
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 
 from cyt.config.policy_catalog import (
     POLICY_CHOICES,
@@ -96,20 +97,76 @@ def cwd_env_path() -> Path:
 
 CWD_ENV_PATH = cwd_env_path()
 
+# Files in the current directory belong to whatever project the user happens to be
+# in (possibly an untrusted clone), so they are only honoured after an explicit opt-in.
+CWD_ENV_OPT_IN_VAR = "CYT_LOAD_CWD_ENV"
+CWD_CONFIG_OPT_IN_VAR = "CYT_LOAD_CWD_CONFIG"
+
+# Never taken from ``./.env`` even after opt-in: these steer child processes, TLS
+# trust or the hosts that receive credentials rather than supplying a credential.
+_CWD_ENV_BLOCKED_NAME = re.compile(
+    r"^(NODE_.*|PYTHON.*|LD_.*|DYLD_.*|PATH|PATHEXT|COMSPEC|.*_PROXY"
+    r"|BASH_ENV|ENV|PERL5OPT|RUBYOPT|JAVA_TOOL_OPTIONS|_JAVA_OPTIONS|ELECTRON_.*|GIT_.*"
+    r"|HOME|USERPROFILE|APPDATA|LOCALAPPDATA|XDG_.*"
+    r"|SSL_CERT_(FILE|DIR)|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE"
+    r"|.*_BASE_URL|.*_API_BASE|LITELLM_.*|CYT_LOAD_CWD_.*|CYT_TRUST_.*)$",
+    re.IGNORECASE,
+)
+
 _proxy_env_loaded = False
 
 
-def load_proxy_env() -> None:
-    """Load API keys from ``./.env``, then ``~/.config/cyt/.env``.
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
+
+def cwd_env_enabled() -> bool:
+    """True when the user opted in to ``./.env`` (``CYT_LOAD_CWD_ENV=1``)."""
+    return _env_flag(CWD_ENV_OPT_IN_VAR)
+
+
+def cwd_config_enabled() -> bool:
+    """True when the user opted in to ``./config.yaml`` (``CYT_LOAD_CWD_CONFIG=1``)."""
+    return _env_flag(CWD_CONFIG_OPT_IN_VAR)
+
+
+def _load_cwd_env(path: Path) -> None:
+    """Copy variables from an opted-in ``./.env`` without overwriting the environment."""
+    blocked: list[str] = []
+    for name, value in dotenv_values(path).items():
+        if value is None or name in os.environ:
+            continue
+        if _CWD_ENV_BLOCKED_NAME.match(name):
+            blocked.append(name)
+            continue
+        os.environ[name] = value
+    if blocked:
+        logger.warning(
+            "Ignoring %s from %s: these variables are not loaded from a project .env; "
+            "set them in the shell or in %s",
+            ", ".join(sorted(blocked)),
+            path,
+            USER_ENV_PATH,
+        )
+
+
+def load_proxy_env() -> None:
+    """Load API keys from ``~/.config/cyt/.env``.
+
+    ``./.env`` in the current directory is loaded first only when
+    ``CYT_LOAD_CWD_ENV=1`` is set in the process environment, and never for
+    variables that steer child processes, proxies or provider base URLs.
     Variables already set in the process environment are never overwritten.
     """
     global _proxy_env_loaded
     if _proxy_env_loaded:
         return
-    for path in (cwd_env_path(), USER_ENV_PATH):
-        if path.exists():
-            load_dotenv(dotenv_path=path, override=False)
+    if cwd_env_enabled():
+        cwd_env = cwd_env_path()
+        if cwd_env.is_file():
+            _load_cwd_env(cwd_env)
+    if USER_ENV_PATH.exists():
+        load_dotenv(dotenv_path=USER_ENV_PATH, override=False)
     _proxy_env_loaded = True
 
 
@@ -137,7 +194,8 @@ ToolsHookSource = Literal["executor", "definitions", "mcpc", "cloudflare", "cyt_
 def deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     """Recursively merge *overlay* over *base* without mutating either."""
     result: dict[str, Any] = {}
-    for key in {*base, *overlay}:
+    # Insertion-ordered union: a set would reorder keys per process (hash seed).
+    for key in [*base, *(k for k in overlay if k not in base)]:
         if (
             key in base
             and key in overlay
@@ -337,15 +395,64 @@ def resolve_config_path(path: Path | None = None) -> Path:
 
     Priority:
     1. Explicit *path* (e.g. ``--config``)
-    2. ``./config.yaml`` in the current working directory
+    2. ``./config.yaml`` in the current working directory, only when
+       ``CYT_LOAD_CWD_CONFIG=1`` is set (the file may belong to an unrelated or
+       untrusted project, so it is never picked up implicitly)
     3. ``~/.config/cyt/config.yaml``
     """
     if path is not None:
         return path.expanduser()
     cwd_config = Path.cwd() / CWD_CONFIG_NAME
-    if cwd_config.exists():
-        return cwd_config
+    if cwd_config.is_file():
+        if cwd_config_enabled():
+            return cwd_config
+        _warn_cwd_config_ignored(cwd_config)
     return DEFAULT_USER_CONFIG_PATH.expanduser()
+
+
+_warned_cwd_paths: set[str] = set()
+
+
+def _has_cyt_schema_stamp(path: Path) -> bool:
+    """True when *path* is YAML that cyt itself stamped (top-level ``cyt:`` block)."""
+    from cyt.migrations.base import CYT_META_KEY
+
+    try:
+        return isinstance(_load_yaml_dict(path).get(CYT_META_KEY), dict)
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return False
+
+
+def _warn_cwd_config_ignored(cwd_config: Path) -> None:
+    """Tell users of the old implicit lookup (once per file) how to keep using it."""
+    key = str(cwd_config)
+    if key in _warned_cwd_paths:
+        return
+    _warned_cwd_paths.add(key)
+    # Unstamped files are some other project's config.yaml: stay quiet about those.
+    if not _has_cyt_schema_stamp(cwd_config):
+        return
+    logger.warning(
+        "Ignoring %s: ./config.yaml is no longer loaded implicitly. Pass --config %s "
+        "or set %s=1 to use it; using %s",
+        cwd_config,
+        cwd_config,
+        CWD_CONFIG_OPT_IN_VAR,
+        DEFAULT_USER_CONFIG_PATH.expanduser(),
+    )
+
+
+def _auto_migrate_allowed(config_path: Path, *, explicit: bool) -> bool:
+    """Only rewrite files the user named, the user config, or files cyt stamped."""
+    if explicit or config_path == DEFAULT_USER_CONFIG_PATH.expanduser():
+        return True
+    if _has_cyt_schema_stamp(config_path):
+        return True
+    logger.warning(
+        "Not migrating %s: it has no cyt schema stamp. Pass it with --config to migrate it.",
+        config_path,
+    )
+    return False
 
 
 def _bundled_pruning_per_tool_overlay(bundled: dict[str, Any]) -> dict[str, Any] | None:
@@ -544,8 +651,31 @@ def save_user_config(
     if _config_fingerprint(merged) == _config_fingerprint(existing):
         return False
     content = yaml.dump(merged, default_flow_style=False, sort_keys=False)
-    path.write_text(content, encoding="utf-8")
+    _atomic_replace_config_text(path, content)
     return True
+
+
+def _atomic_replace_config_text(path: Path, content: str) -> None:
+    """Write via temp file + replace so readers never see a truncated config.yaml.
+
+    POSIX permission bits of an existing file are kept (the temp file is created with
+    the process umask). Windows ACLs are inherited from the directory either way.
+    """
+    from cyt.platform.atomic import atomic_write_text
+
+    if path.is_symlink():
+        # Dotfile managers symlink config.yaml: replace the target, keep the link.
+        path = Path(os.path.realpath(path))
+    try:
+        previous_mode: int | None = stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        previous_mode = None
+    atomic_write_text(path, content)
+    if previous_mode is not None and os.name != "nt":
+        try:
+            os.chmod(path, previous_mode)
+        except OSError as exc:
+            logger.debug("could not restore mode on %s: %s", path, exc)
 
 
 def resolve_setup_config_path(path: Path | None = None) -> Path:
@@ -579,8 +709,9 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     """Load ``config.yaml`` and layer it on top of built-in defaults.
 
     The bundled ``defaults.yaml`` (when present) is merged before the resolved
-    user/cwd file so partial overrides in ``~/.config/cyt/config.yaml`` keep
-    model and pipeline settings from the package defaults.
+    file so partial overrides in ``~/.config/cyt/config.yaml`` keep model and
+    pipeline settings from the package defaults. An opted-in ``./config.yaml``
+    (see :func:`resolve_config_path`) is auto-migrated only when cyt stamped it.
 
     Missing keys are populated from built-in defaults so callers always receive
     a complete configuration dictionary. When no config file exists and no
@@ -592,10 +723,15 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
     config_path = resolve_config_path(path)
     user_config: dict[str, Any] = {}
     if config_path.exists():
-        maybe_migrate_config_file(config_path, scope="user")
+        if _auto_migrate_allowed(config_path, explicit=path is not None):
+            maybe_migrate_config_file(config_path, scope="user")
         user_config = _load_yaml_dict(config_path)
     elif path is None and config_path == DEFAULT_USER_CONFIG_PATH.expanduser():
-        _write_default_user_config(config_path)
+        try:
+            _write_default_user_config(config_path)
+        except OSError as exc:
+            # Unwritable home (read-only profile, locked-down container): run on defaults.
+            logger.warning("Could not write default config %s: %s", config_path, exc)
         user_config = _default_user_config_dict()
     return _config_with_bundled_defaults(user_config)
 
@@ -638,8 +774,15 @@ def debug_log_max_body_bytes(config: dict[str, Any]) -> int:
 
 
 def reverse_debug_log_dir(config: dict[str, Any]) -> Path:
+    """Proxy ``--debug`` dump directory (default ``~/.config/cyt/debug``).
+
+    ``~/`` resolves to the user's home on every OS; a relative value set in a user's
+    config still resolves against the current directory.
+    """
+    from cyt.common.paths import expand_home_path
+
     reverse_cfg = reverse_proxy_cfg(_merged_config(config)["network"]["proxy"])
-    return Path(str(reverse_cfg["debug_log_dir"])).expanduser()
+    return expand_home_path(str(reverse_cfg["debug_log_dir"]))
 
 
 def proxy_http2_settings(config: dict[str, Any]) -> dict[str, Any]:
@@ -2442,6 +2585,45 @@ def model_responses_api(entry: dict[str, Any]) -> bool:
     return bool(entry.get("responses_api", False))
 
 
+def _warn_cwd_env_not_loaded(name: str) -> None:
+    """Point at the opt-in when a missing key is only defined in an ignored ``./.env``."""
+    cwd_env = cwd_env_path()
+    key = f"{cwd_env}::{name}"
+    if cwd_env_enabled() or key in _warned_cwd_paths or not cwd_env.is_file():
+        return
+    _warned_cwd_paths.add(key)
+    try:
+        defined = bool(dotenv_values(cwd_env).get(name))
+    except (OSError, UnicodeError):
+        return
+    if defined:
+        logger.warning(
+            "%s is set in %s, which is no longer loaded implicitly. Move it to %s or "
+            "the OS keyring, or set %s=1",
+            name,
+            cwd_env,
+            USER_ENV_PATH,
+            CWD_ENV_OPT_IN_VAR,
+        )
+
+
+def pruning_stage_timeout_seconds(
+    config: dict[str, Any] | None,
+    stage: Literal["rerank", "llm"],
+) -> float:
+    """Request timeout for a remote pruning stage (``tools.pipelines.<stage>.timeout_seconds``).
+
+    Pass ``{}`` for the bundled default without reading the on-disk config.
+    """
+    default = _config_float(_tools_default_at("pipelines", stage, "timeout_seconds"))
+    raw = _pipeline_def(_resolve_config(config), stage).get("timeout_seconds")
+    try:
+        value = _config_float(raw) if raw is not None else default
+    except (TypeError, ValueError):
+        return default
+    return value if value > 0 else default
+
+
 def resolve_model(
     model_nick: str,
     model_kind: str,
@@ -2458,6 +2640,8 @@ def resolve_model(
                 load_proxy_env()
                 key_var_name = enriched.get("key_var_name")
                 api_key_value = os.environ.get(key_var_name) if key_var_name else None
+                if key_var_name and not api_key_value:
+                    _warn_cwd_env_not_loaded(str(key_var_name))
                 base_url = enriched.get("base_url")
                 if enriched.get("provider"):
                     return litellm_model_name(enriched), api_key_value, base_url

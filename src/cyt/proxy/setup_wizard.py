@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import copy
 import getpass
+import os
 import re
 import sys
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 from urllib.parse import urlparse
 
 from cyt.config import (
@@ -1001,19 +1002,20 @@ def write_env_file(
     *,
     overwrite_existing: bool = False,
 ) -> None:
-    """Merge *updates* into *path* (.env format)."""
+    """Merge *updates* into *path* (.env format).
+
+    The file holds API keys: it is written through an owner-only (0600) temp file and renamed
+    into place, so it is never readable by other users and a failed write keeps the old keys.
+    """
+    from cyt.proxy.private_file import write_private_text
+
     path = path.expanduser()
-    path.parent.mkdir(parents=True, exist_ok=True)
     existing = parse_env_file(path)
     for key, value in updates.items():
         if key in existing and not overwrite_existing:
             continue
         existing[key] = value
-    path.write_text(format_env_lines(existing), encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
+    write_private_text(path, format_env_lines(existing))
 
 
 def build_setup_overlay(
@@ -1090,12 +1092,61 @@ def print_proxy_urls(port: int, endpoints: list[str], *, host: str = LOCAL_SERVE
         print(f"http://{host}:{port}/{endpoint}")
 
 
+# ``closed``: the last prompt was answered by EOF (its default). ``repeats``: consecutive EOF
+# answers to the same prompt text, a safety net for validation loops outside this module.
+_PROMPT_EOF_STATE: dict[str, Any] = {"closed": False, "last_text": None, "repeats": 0}
+_PROMPT_EOF_MAX_REPEATS = 20
+
+
+def _exit_no_stdin(text: str) -> NoReturn:
+    hint = ""
+    if os.environ.get("MSYSTEM"):
+        hint = " (in Git Bash/mintty, run it through winpty)"
+    raise SystemExit(
+        f"\ncyt: no input available on stdin for: {text.strip()}\n"
+        f"Run this command in an interactive terminal{hint}.",
+    )
+
+
+def _prompt_on_eof(text: str, default: str | None) -> str:
+    """Answer a prompt whose stdin is closed (CI, ``< /dev/null``, Ctrl+D / Ctrl+Z).
+
+    The default is used when there is one; otherwise stop with a clear message instead of
+    an ``EOFError`` traceback. The same prompt asked over and over on EOF is a validation
+    loop rejecting its own default, which would spin forever: that stops too.
+    """
+    state = _PROMPT_EOF_STATE
+    state["repeats"] = state["repeats"] + 1 if state["last_text"] == text else 1
+    state["last_text"] = text
+    state["closed"] = True
+    if default is None or state["repeats"] > _PROMPT_EOF_MAX_REPEATS:
+        _exit_no_stdin(text)
+    shown = f" ({default!r})" if default else ""
+    print(f"\n(no input available on stdin; using the default{shown})", file=sys.stderr)
+    return default
+
+
+def _exit_if_stdin_closed(text: str) -> None:
+    """Call before a validation loop re-prompts: on EOF the rejected value was the default.
+
+    *text* must occur in the loop's prompt text, so a stale EOF from another prompt (or a
+    test that replaces ``_prompt``) never stops an unrelated loop.
+    """
+    last_text = _PROMPT_EOF_STATE["last_text"]
+    if _PROMPT_EOF_STATE["closed"] and isinstance(last_text, str) and text in last_text:
+        _exit_no_stdin(text)
+
+
 def _prompt(text: str, default: str | None = None) -> str:
     if default is not None and default != "":
         suffix = f" [{default}]"
     else:
         suffix = ""
-    value = input(f"{text}{suffix}: ").strip()
+    try:
+        value = input(f"{text}{suffix}: ").strip()
+    except EOFError:
+        return _prompt_on_eof(text, default)
+    _PROMPT_EOF_STATE.update(closed=False, last_text=None, repeats=0)
     if not value and default is not None:
         return default
     return value
@@ -1116,6 +1167,7 @@ def _prompt_required(text: str, default: str | None = None) -> str:
     while True:
         if value := _prompt(text, default).strip():
             return value
+        _exit_if_stdin_closed(text)
         print("This field is required.", file=sys.stderr)
 
 
@@ -1140,6 +1192,7 @@ def _prompt_int(text: str, default: int) -> int:
         try:
             return int(raw)
         except ValueError:
+            _exit_if_stdin_closed(text)
             print("Enter a valid integer.", file=sys.stderr)
 
 
@@ -1150,6 +1203,7 @@ def _prompt_float(text: str, default: float | None = None) -> float:
         try:
             return float(raw)
         except ValueError:
+            _exit_if_stdin_closed(text)
             print("Enter a valid number.", file=sys.stderr)
 
 
@@ -1177,6 +1231,7 @@ def _prompt_domain_match(
             return parsed
         if not required:
             return None
+        _exit_if_stdin_closed("domain_match")
         print("domain_match is required (at least one hostname).", file=sys.stderr)
 
 
@@ -1202,6 +1257,7 @@ def _prompt_cost_per_token(label: str, default_per_token: float | None = None) -
         try:
             return parse_cost_per_token(raw)
         except ValueError:
+            _exit_if_stdin_closed(label)
             print("Enter a dollar amount per 1M tokens or a per-token value.", file=sys.stderr)
 
 
@@ -1221,6 +1277,7 @@ def _prompt_pruner_input_cost(
         )
         if error is None:
             return in_cost
+        _exit_if_stdin_closed("input_cost_per_token")
         print(error, file=sys.stderr)
         default_per_token = in_cost
 
@@ -1248,6 +1305,7 @@ def _prompt_choice[ChoiceT: str](
                 return choices[idx]
         except ValueError:
             pass
+        _exit_if_stdin_closed(text)
         print(f"Choose 1-{len(choices)}.", file=sys.stderr)
 
 
@@ -1609,6 +1667,7 @@ def _prompt_skills_directories(skills_cfg: dict[str, Any]) -> list[str]:
             return parsed
         if default_str:
             return default_dirs
+        _exit_if_stdin_closed("Skills directories")
         print("Enter at least one directory path.", file=sys.stderr)
 
 
@@ -1695,7 +1754,9 @@ def _apply_model_metadata_updates(
     entry: dict[str, Any],
     updates: dict[str, Any],
 ) -> None:
-    provider_updates = {key: updates[key] for key in ("provider", "domain_match") if key in updates}
+    provider_updates: dict[str, Any] = {
+        key: updates[key] for key in ("provider", "domain_match") if key in updates
+    }
     if provider_updates:
         _upsert_provider_metadata(config, entry, provider_updates)
     pricing_updates = updates.get("pricing")
@@ -1862,7 +1923,12 @@ def _prompt_env_secrets(
                 default_yes=False,
             ):
                 continue
-        if secret := getpass.getpass(f"{key_var}: "):
+        try:
+            secret = getpass.getpass(f"{key_var}: ")
+        except EOFError:
+            print(f"\n(no input available on stdin; {key_var} not written)", file=sys.stderr)
+            break
+        if secret:
             updates[key_var] = secret
     if updates:
         write_env_file(

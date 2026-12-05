@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import logging
+import os
 import sqlite3
+import stat
 import threading
 import time
 from dataclasses import dataclass
@@ -14,6 +17,8 @@ from cyt.common.paths import is_default_user_cyt_db, is_ephemeral_workspace_path
 from cyt.tool_examples.flatten import FlattenedExample, flatten_args
 from cyt.tool_examples.hash_utils import content_hash
 from cyt.tool_examples.identity import is_valid_tool_example_identity
+
+logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 2
 
@@ -89,11 +94,34 @@ class ToolExampleRow:
     success_count: int = 1
 
 
+_DB_FILE_MODE = 0o600
+
+
+def _ensure_owner_only_db_file(db_path: str) -> None:
+    """Create the examples DB ``0600`` (or tighten an existing one) on POSIX.
+
+    The DB holds real tool-call arguments. SQLite gives its journal file the same mode
+    as the database. On Windows mode bits carry no ACL meaning: the file inherits the
+    ACL of its directory, which under the user profile (``~/.config/cyt``) is
+    owner/SYSTEM/Administrators only.
+    """
+    if os.name == "nt" or db_path == ":memory:" or db_path.startswith("file:"):
+        return
+    try:
+        fd = os.open(db_path, os.O_RDWR | os.O_CREAT, _DB_FILE_MODE)
+        os.close(fd)
+        if stat.S_IMODE(os.stat(db_path).st_mode) & 0o077:
+            os.chmod(db_path, _DB_FILE_MODE)
+    except OSError as exc:
+        logger.debug("could not restrict permissions on %s: %s", db_path, exc)
+
+
 class ToolExamplesStore:
     def __init__(self, db_path: str) -> None:
         self._db_path = str(Path(db_path).expanduser())
         self._lock = threading.RLock()
         Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+        _ensure_owner_only_db_file(self._db_path)
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=TRUNCATE")
         self._conn.execute("PRAGMA foreign_keys=ON")

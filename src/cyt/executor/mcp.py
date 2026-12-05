@@ -8,6 +8,8 @@ from typing import Any
 
 import httpx
 
+from cyt.proxy.tls_trust import httpx_verify
+
 logger = logging.getLogger(__name__)
 
 _MCP_PATH = "/mcp"
@@ -206,6 +208,7 @@ async def fetch_executor_mcp_cache_async(
         base_url=base_url.rstrip("/"),
         headers=headers,
         timeout=timeout,
+        verify=httpx_verify(),
     ) as client:
         session_id, _init_result = await _initialize_session(client)
         await _notify_initialized(client, session_id=session_id)

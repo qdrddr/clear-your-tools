@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import tomllib
 from pathlib import Path
 from typing import Any, Literal, cast
 
-from cyt_client.compat import is_windows
 from cyt_client.hook_executable import (
     is_uv_hook_command,
     is_uv_run_dev_hook_command,
@@ -40,6 +40,7 @@ DEFAULT_AGGREGATOR_PATH = Path("~/.config/cyt/mcp-config.yaml")
 CytMcpTransport = Literal["stdio", "http"]
 DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8765
+DEFAULT_WORKSPACE_HTTP_PORT = 8766
 DEFAULT_MCP_PATH = "/mcp"
 DEFAULT_CATALOG_PATH = "/catalog"
 
@@ -78,10 +79,14 @@ def _cyt_mcp_frontend_from_command(command: object, args: object) -> bool:
 
 
 def _cyt_mcp_frontend_from_url(url: object) -> bool:
+    """The default user (``cyt-mcp-usr``) or workspace (``cyt-mcp-ws``) gateway URL."""
     if not isinstance(url, str):
         return False
     normalized = url.strip().rstrip("/")
-    return normalized == cyt_mcp_http_mcp_url().rstrip("/")
+    return normalized in {
+        cyt_mcp_http_mcp_url(port=port).rstrip("/")
+        for port in (DEFAULT_HTTP_PORT, DEFAULT_WORKSPACE_HTTP_PORT)
+    }
 
 
 def is_cyt_mcp_frontend_server(name: str, spec: object) -> bool:
@@ -181,6 +186,9 @@ def _agent_mcp_env() -> dict[str, str]:
     return {CYT_WORKSPACE_ENV: CURSOR_WORKSPACE_FOLDER}
 
 
+_AGENTS_WITHOUT_WORKSPACE_FOLDER = frozenset({"claude", "codex"})
+
+
 def build_cyt_mcp_mcp_server_entry(
     agent: str,
     *,
@@ -200,32 +208,21 @@ def build_cyt_mcp_mcp_server_entry(
         _append_config_arg(["--agent", agent_name], aggregator_config),
     )
     if dev_repo_root is not None and dev_script_rel:
-        if is_windows():
-            from cyt_client.hook_invocation import install_windows_cyt_mcp_dev_wrapper
-
-            wrapper_path = install_windows_cyt_mcp_dev_wrapper(
-                dev_repo_root=Path(dev_repo_root),
-            )
-            entry: dict[str, Any] = {
-                "command": str(wrapper_path),
-                "args": mcp_args,
-                "env": _agent_mcp_env(),
-                "cwd": workspace_cwd or CURSOR_WORKSPACE_FOLDER,
-            }
-        else:
-            uv = resolve_hook_executable("uv")
-            entry = {
-                "command": uv,
-                "args": [
-                    "run",
-                    "--directory",
-                    str(dev_repo_root),
-                    dev_script_rel,
-                    *mcp_args,
-                ],
-                "env": _agent_mcp_env(),
-                "cwd": workspace_cwd or CURSOR_WORKSPACE_FOLDER,
-            }
+        # Agents spawn MCP servers from an argv list, so uv runs directly on every OS. A
+        # .cmd wrapper would re-parse the forwarded arguments in cmd.exe and leave an extra
+        # process between the agent and the gateway.
+        entry: dict[str, Any] = {
+            "command": resolve_hook_executable("uv"),
+            "args": [
+                "run",
+                "--directory",
+                str(dev_repo_root),
+                dev_script_rel,
+                *mcp_args,
+            ],
+            "env": _agent_mcp_env(),
+            "cwd": workspace_cwd or CURSOR_WORKSPACE_FOLDER,
+        }
     else:
         entry = {
             "command": resolve_hook_executable(INSTALLED_CYT_MCP_COMMAND),
@@ -233,16 +230,23 @@ def build_cyt_mcp_mcp_server_entry(
             "env": _agent_mcp_env(),
             "cwd": workspace_cwd or CURSOR_WORKSPACE_FOLDER,
         }
+    if agent_name in _AGENTS_WITHOUT_WORKSPACE_FOLDER:
+        # Claude Code reads ${workspaceFolder} as a (missing) environment variable and Codex
+        # passes it through literally. The gateway finds the workspace from its cwd instead.
+        entry = _without_workspace_template(entry)
     return entry
+
+
+_CMD_C_PREFIX_RE = re.compile(r"cmd(?:\.exe)?(?:\s+/[ds])*\s+/c", re.IGNORECASE)
 
 
 def _strip_env_prefix(command: str) -> str:
     text = command.strip()
     if not text:
         return text
-    lowered = text.casefold()
-    if lowered.startswith("cmd /c"):
-        inner = text[6:].strip()
+    cmd_prefix = _CMD_C_PREFIX_RE.match(text)
+    if cmd_prefix is not None:
+        inner = text[cmd_prefix.end() :].strip()
         if inner.startswith('"') and inner.endswith('"'):
             inner = inner[1:-1]
         resolved: str | None = None
@@ -281,9 +285,13 @@ def _inner_command_from_windows_wrapper(command: str) -> str | None:
         stripped = line.strip()
         if not stripped or stripped.casefold() == "@echo off":
             continue
+        # ``%`` is doubled inside batch files; the hook command itself has single ``%``.
+        stripped = stripped.replace("%%", "%").removesuffix(" %*")
         if " run --directory " in stripped:
             return stripped
-        if stripped.casefold().startswith(("set ", "setlocal", "if ", "else ", "call ")):
+        if stripped.casefold().startswith(
+            ("set ", "setlocal", "if ", "else ", "call ", "chcp ", "@chcp "),
+        ):
             continue
         fallback = stripped
     return fallback
@@ -426,26 +434,162 @@ def mcp_entries_equivalent(existing: object, desired: dict[str, Any]) -> bool:
     return all(existing_dict.get(key) == value for key, value in desired.items())
 
 
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def toml_key(key: str) -> str:
+    """One TOML key part: bare when allowed, otherwise a quoted basic string."""
+    return key if _TOML_BARE_KEY_RE.match(key) else toml_string(key)
+
+
+def toml_string(value: str) -> str:
+    """TOML basic string. JSON escaping is a subset of TOML's, except for DEL."""
+    return json.dumps(value).replace("\x7f", "\\u007f")
+
+
+def toml_value(value: object) -> str | None:
+    """Single-line TOML value, or None when *value* has no TOML form (e.g. null)."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int | float):
+        return repr(value)
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, list | tuple):
+        items = [toml_value(item) for item in value]
+        return "[" + ", ".join(item for item in items if item is not None) + "]"
+    if isinstance(value, dict):
+        pairs = []
+        for key, item in value.items():
+            rendered = toml_value(item)
+            if rendered is not None:
+                pairs.append(f"{toml_key(str(key))} = {rendered}")
+        # Inline tables must stay on one line in TOML 1.0.
+        return "{ " + ", ".join(pairs) + " }" if pairs else "{}"
+    return None
+
+
+def codex_mcp_server_section(server_key: str) -> str:
+    return f"[mcp_servers.{toml_key(server_key)}]"
+
+
+def codex_mcp_server_toml_block(server_key: str, spec: dict[str, Any]) -> str:
+    """``[mcp_servers.<key>]`` block holding every key of *spec*, as valid TOML.
+
+    Strings are escaped (Windows paths contain backslashes, which are escape characters in
+    TOML basic strings) and nested dicts become one-line inline tables.
+    """
+    lines = [f"\n{codex_mcp_server_section(server_key)}"]
+    for key, value in spec.items():
+        rendered = toml_value(value)
+        if rendered is not None:
+            lines.append(f"{toml_key(str(key))} = {rendered}")
+    return "\n".join(lines) + "\n"
+
+
+def _toml_header_key_parts(line: str) -> list[str] | None:
+    """Dotted key of a ``[table]`` / ``[[array]]`` header line, or None for other lines."""
+    text = line.strip()
+    if not text.startswith("["):
+        return None
+    try:
+        current: dict[str, Any] = tomllib.loads(text + "\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    parts: list[str] = []
+    while len(current) == 1:
+        key, value = next(iter(current.items()))
+        parts.append(str(key))
+        # ``[[a.b]]`` parses to {"a": {"b": [{}]}}: unwrap a one-element array of tables.
+        if isinstance(value, list) and len(value) == 1:
+            value = value[0]
+        if not isinstance(value, dict):
+            break
+        current = value
+    return parts or None
+
+
+def remove_codex_mcp_server_section(text: str, server_key: str) -> tuple[str, bool]:
+    """Drop ``[mcp_servers.<key>]`` and its sub-tables; keep every other table intact."""
+    kept: list[str] = []
+    skipping = False
+    changed = False
+    for line in text.splitlines(keepends=True):
+        header = _toml_header_key_parts(line)
+        if header is not None:
+            skipping = len(header) >= 2 and header[0] == "mcp_servers" and header[1] == server_key
+            if skipping:
+                changed = True
+                while kept and not kept[-1].strip():
+                    kept.pop()
+                continue
+            if changed and kept and kept[-1].strip():
+                kept.append("\n")
+        if not skipping:
+            kept.append(line)
+    if not changed:
+        return text, False
+    result = "".join(kept)
+    if result and not result.endswith("\n"):
+        result += "\n"
+    return result, True
+
+
+def upsert_codex_mcp_server_block(text: str, server_key: str, block: str) -> str:
+    """Replace the server's section with *block* (appended at the end of the file)."""
+    stripped, _removed = remove_codex_mcp_server_section(text, server_key)
+    if not stripped.strip():
+        return block.lstrip("\n")
+    return stripped.rstrip() + "\n" + block
+
+
+def _without_workspace_template(entry: dict[str, Any]) -> dict[str, Any]:
+    """Drop ``${workspaceFolder}`` values: only Cursor expands that token."""
+    cleaned = dict(entry)
+    args = cleaned.get("args")
+    if isinstance(args, list):
+        kept: list[Any] = []
+        skip_next = False
+        for index, arg in enumerate(args):
+            if skip_next:
+                skip_next = False
+                continue
+            following = args[index + 1] if index + 1 < len(args) else None
+            if arg == "--workspace" and following == CURSOR_WORKSPACE_FOLDER:
+                skip_next = True
+                continue
+            kept.append(arg)
+        cleaned["args"] = kept
+    cwd = cleaned.get("cwd")
+    if isinstance(cwd, str) and CURSOR_WORKSPACE_FOLDER in cwd:
+        cleaned.pop("cwd")
+    env = cleaned.get("env")
+    if isinstance(env, dict):
+        env = {k: v for k, v in env.items() if CURSOR_WORKSPACE_FOLDER not in str(v)}
+        if env:
+            cleaned["env"] = env
+        else:
+            cleaned.pop("env")
+    return cleaned
+
+
 def codex_cyt_mcp_toml_block(
     agent: str,
     entry: dict[str, Any],
     *,
     server_key: str = CYT_MCP_SERVER_KEY,
 ) -> str:
-    section = f"[mcp_servers.{server_key}]"
     url = entry.get("url")
     if isinstance(url, str) and url.strip():
-        return f'\n{section}\nurl = "{url.strip()}"\n'
-    command = str(entry.get("command", INSTALLED_CYT_MCP_COMMAND))
+        return codex_mcp_server_toml_block(server_key, {"url": url.strip()})
+    spec: dict[str, Any] = {"command": str(entry.get("command", INSTALLED_CYT_MCP_COMMAND))}
     args = entry.get("args")
-    if not isinstance(args, list):
-        args = ["--agent", agent]
-    args_json = json.dumps(args)
-    lines = [f"\n{section}", f'command = "{command}"', f"args = {args_json}"]
+    spec["args"] = list(args) if isinstance(args, list) else ["--agent", agent]
     cwd = entry.get("cwd")
     if isinstance(cwd, str) and cwd.strip():
-        lines.append(f'cwd = "{cwd.strip()}"')
+        spec["cwd"] = cwd.strip()
     env = entry.get("env")
     if isinstance(env, dict) and env:
-        lines.append(f"env = {json.dumps(env)}")
-    return "\n".join(lines) + "\n"
+        spec["env"] = {str(key): str(value) for key, value in env.items()}
+    # Codex does not expand ${workspaceFolder}; the gateway resolves the workspace itself.
+    return codex_mcp_server_toml_block(server_key, _without_workspace_template(spec))

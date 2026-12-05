@@ -32,7 +32,7 @@ def test_stub_minimal_required_schema_strips_descriptions() -> None:
     )
     stub = _stub_from_tool(tool, retain=_BASIC_RETAIN)
     mcp = stub.to_mcp_tool()
-    schema = mcp.inputSchema
+    schema = mcp.input_schema
     assert schema["required"] == ["query"]
     assert schema["properties"]["query"] == {"type": "string"}
     assert "description" not in schema["properties"]["query"]
@@ -43,7 +43,7 @@ def test_stub_empty_schema_when_required_properties_not_retained() -> None:
     tool = Tool.from_function(lambda path: path, name="filesystem_read_file")
     stub = _stub_from_tool(tool, retain=_EMPTY_REQUIRED_RETAIN)
     mcp = stub.to_mcp_tool()
-    assert mcp.inputSchema == {"type": "object", "properties": {}}
+    assert mcp.input_schema == {"type": "object", "properties": {}}
 
 
 def test_resolve_stub_retain_basic_includes_required_property_names() -> None:
@@ -59,6 +59,18 @@ def test_build_catalog_excludes_search_tool() -> None:
     assert MCP_WIRE_SEARCH_TOOL_NAME not in names
     assert "codebase-memory-mcp_query_graph" in names
     assert "codebase-memory-mcp_query_graph" in search_index
+
+
+def test_build_catalog_keeps_only_declared_titles() -> None:
+    untitled = Tool(name="graphify_query_graph", parameters={"type": "object"})
+    titled = Tool(name="graphify_explain", title="Explain node", parameters={"type": "object"})
+    catalog, search_index = build_catalog_from_tools([untitled, titled])
+    by_name = {entry["name"]: entry for entry in catalog}
+    # fastmcp 4 derives a display title from the name; the catalog must not record it.
+    assert "title" not in by_name["graphify_query_graph"]
+    assert "title" not in search_index["graphify_query_graph"]
+    assert by_name["graphify_explain"]["title"] == "Explain node"
+    assert search_index["graphify_explain"]["title"] == "Explain node"
 
 
 def test_stub_list_transform_filters_denied_tools() -> None:
@@ -111,10 +123,10 @@ def test_stub_list_uses_refreshed_search_tool_enum() -> None:
     search_stub = next(
         stub for stub in stubs if stub.to_mcp_tool().name == MCP_WIRE_SEARCH_TOOL_NAME
     )
-    enum_values = search_stub.to_mcp_tool().inputSchema["properties"]["tool_name"]["enum"]
+    enum_values = search_stub.to_mcp_tool().input_schema["properties"]["tool_name"]["enum"]
     assert "codebase-memory-mcp_search_graph" in enum_values
 
     backend_stub = next(
         stub for stub in stubs if stub.to_mcp_tool().name == "codebase-memory-mcp_search_graph"
     )
-    assert backend_stub.to_mcp_tool().inputSchema == {"type": "object", "properties": {}}
+    assert backend_stub.to_mcp_tool().input_schema == {"type": "object", "properties": {}}

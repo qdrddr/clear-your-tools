@@ -17,8 +17,11 @@ from cyt_client.hook_executable import (
     build_installed_cyt_daemon_start_command,
     build_uv_run_dev_command,
     is_uv_run_dev_hook_command,
+    quote_hook_script_path,
     resolve_hook_executable,
+    unquote_hook_command,
 )
+from cyt_client.hook_invocation import _write_windows_wrapper, windows_inline_env_command
 
 CYT_DAEMON_START_ARGS = ("hook", "daemon", "start", "--unattended")
 CYT_DAEMON_RESTART_ARGS = ("hook", "daemon", "restart")
@@ -265,20 +268,7 @@ def prefix_command_env(env: dict[str, str], command: str) -> str:
     if is_windows():
         if is_windows_hook_wrapper_command(command):
             return command
-        parts: list[str] = []
-        for key, value in env.items():
-            if any(char in value for char in (" ", '"', "&", "|", "<", ">", "^")):
-                escaped = value.replace('"', '""')
-                parts.append(f'set "{key}={escaped}"')
-            else:
-                parts.append(f"set {key}={value}")
-        if command.lower().endswith(".cmd"):
-            tail = f'call "{command}"'
-        elif any(char in command for char in (" ", "&", "|", "<", ">")):
-            tail = f'"{command}"'
-        else:
-            tail = command
-        return "cmd /c " + " && ".join([*parts, tail])
+        return windows_inline_env_command(env, command)
     if is_hook_shell_wrapper_command(command):
         return command
     prefix = " ".join(f"{key}={value}" for key, value in env.items())
@@ -308,37 +298,6 @@ _AGENT_WORKSPACE_ENV_VARS: tuple[str, ...] = (
     "CLAUDE_PROJECT_DIR",
     "CODEX_PROJECT_DIR",
 )
-
-
-def _windows_wrapper_env_lines(env: dict[str, str]) -> list[str]:
-    """Emit batch ``set`` lines for Windows hook wrapper scripts."""
-    from cyt.hook.workspace_resolution import CYT_WORKSPACE_ENV
-
-    lines: list[str] = []
-    for key, value in env.items():
-        if value == _WORKSPACE_FOLDER_TEMPLATE and key == CYT_WORKSPACE_ENV:
-            for agent_var in _AGENT_WORKSPACE_ENV_VARS:
-                lines.append(
-                    f'if not defined {key} if defined {agent_var} set "{key}=!{agent_var}!"',
-                )
-            continue
-        escaped = value.replace("%", "%%")
-        lines.append(f'set "{key}={escaped}"')
-    return lines
-
-
-def _write_windows_wrapper(
-    path: Path,
-    inner_command: str,
-    *,
-    env: dict[str, str] | None = None,
-) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lines = ["@echo off", "setlocal EnableDelayedExpansion"]
-    if env:
-        lines.extend(_windows_wrapper_env_lines(env))
-    lines.append(inner_command)
-    path.write_text("\r\n".join(lines) + "\r\n", encoding="utf-8")
 
 
 def _unix_wrapper_env_lines(env: dict[str, str]) -> list[str]:
@@ -527,11 +486,11 @@ def remove_hook_shell_wrappers() -> list[Path]:
 
 def _windows_cmd_basename(command: str) -> str:
     """Return the final ``.cmd`` filename from a Windows hook command path."""
-    return PureWindowsPath(command.strip().strip('"')).name.casefold()
+    return PureWindowsPath(unquote_hook_command(command)).name.casefold()
 
 
 def is_windows_hook_wrapper_command(command: str) -> bool:
-    normalized = command.strip().strip('"').casefold()
+    normalized = unquote_hook_command(command).casefold()
     if not normalized.endswith(".cmd"):
         return False
     name = _windows_cmd_basename(normalized)
@@ -539,7 +498,7 @@ def is_windows_hook_wrapper_command(command: str) -> bool:
 
 
 def is_unix_hook_wrapper_command(command: str) -> bool:
-    normalized = command.strip().strip('"').casefold()
+    normalized = unquote_hook_command(command).casefold()
     if not normalized.endswith(".sh"):
         return False
     name = Path(normalized).name
@@ -552,7 +511,7 @@ def is_hook_shell_wrapper_command(command: str) -> bool:
 
 def infer_hook_wrapper_mode_from_command(command: str) -> Literal["dev", "installed"] | None:
     """Return wrapper mode inferred from a hook shell wrapper command path."""
-    name = Path(command.strip().strip('"')).name.casefold()
+    name = Path(unquote_hook_command(command)).name.casefold()
     dev_names = {
         UNIX_CLIENT_DEV_WRAPPER.casefold(),
         UNIX_DAEMON_START_DEV_WRAPPER.casefold(),
@@ -606,7 +565,9 @@ def ensure_hook_wrapper_scripts_for_hooks_file(
     resolved_hooks_path = (hooks_path or cursor_hooks_json_path()).expanduser()
     wrapper_commands = _collect_hook_wrapper_commands_from_hooks_json(resolved_hooks_path)
     missing = [
-        command for command in wrapper_commands if not Path(command.strip()).expanduser().is_file()
+        command
+        for command in wrapper_commands
+        if not Path(unquote_hook_command(command)).expanduser().is_file()
     ]
     if not missing:
         return []
@@ -631,7 +592,9 @@ def ensure_hook_wrapper_scripts_for_hooks_file(
     )
     installed = install_hook_shell_wrappers(invocation=invocation)
     repaired = [
-        path for command in missing if (path := Path(command.strip()).expanduser()).is_file()
+        path
+        for command in missing
+        if (path := Path(unquote_hook_command(command)).expanduser()).is_file()
     ]
     if not repaired:
         repaired = [installed["client"], installed["daemon_start"]]
@@ -660,8 +623,10 @@ def cursor_hook_client_command(
                 invocation=invocation,
                 hook_env=hook_env,
             )
-            return str(wrappers["client"])
-        return str(hook_shell_wrapper_paths(invocation=invocation)["client"])
+            return quote_hook_script_path(wrappers["client"])
+        return quote_hook_script_path(
+            hook_shell_wrapper_paths(invocation=invocation)["client"],
+        )
     return _inline_cyt_client_command(invocation=invocation)
 
 
@@ -679,8 +644,10 @@ def cursor_hook_daemon_start_command(
                 invocation=invocation,
                 hook_env=hook_env,
             )
-            return str(wrappers["daemon_start"])
-        return str(hook_shell_wrapper_paths(invocation=invocation)["daemon_start"])
+            return quote_hook_script_path(wrappers["daemon_start"])
+        return quote_hook_script_path(
+            hook_shell_wrapper_paths(invocation=invocation)["daemon_start"],
+        )
     return _inline_cyt_daemon_start_command(invocation=invocation)
 
 
@@ -775,7 +742,7 @@ def cyt_mcp_mcp_server_entry(
 
 
 def is_dev_cyt_hook_command(command: str) -> bool:
-    normalized = command.strip().strip('"')
+    normalized = unquote_hook_command(command)
     if is_hook_shell_wrapper_command(normalized):
         lowered = normalized.casefold()
         return lowered.endswith(

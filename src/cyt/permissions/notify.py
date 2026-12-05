@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from cyt.hook.daemon_client import resolve_hook_path
+from cyt_client.transport import loopback_urlopen as urlopen
 
 PERMISSIONS_CHANGED_PATH = "/hook/permissions/changed"
 NOTIFY_TIMEOUT_SECONDS = 0.5
@@ -44,7 +45,7 @@ def notify_permissions_changed(
     )
     try:
         with urlopen(request, timeout=NOTIFY_TIMEOUT_SECONDS) as response:
-            code = response.getcode()
+            code = response.status
             return isinstance(code, int) and 200 <= code < 300
     except (HTTPError, URLError, OSError, TimeoutError):
         return False

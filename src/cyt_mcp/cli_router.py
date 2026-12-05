@@ -17,6 +17,9 @@ def main() -> int:
     perm_argv = _permissions_argv(sys.argv[1:])
     if perm_argv is not None:
         from cyt.permissions.cli import main as permissions_main
+        from cyt.platform.compat import ensure_utf8_stdio
+
+        ensure_utf8_stdio()
 
         permissions_main(perm_argv)
         return 0

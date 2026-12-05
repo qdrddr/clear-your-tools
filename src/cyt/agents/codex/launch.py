@@ -8,14 +8,16 @@ import re
 import shutil
 import subprocess
 import tomllib
-from pathlib import Path
 from typing import Any
 
 from cyt.launch.agent_credentials import AgentAuthBinding
 from cyt.launch.config import codex_env_key_name
+from cyt_client.agent import codex_home
+from cyt_client.hook_executable import reject_cmd_shim_unsafe_args
 
-CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
-CODEX_AUTH_PATH = Path.home() / ".codex" / "auth.json"
+# Codex reads its config from $CODEX_HOME when that is set, else from ~/.codex.
+CODEX_CONFIG_PATH = codex_home() / "config.toml"
+CODEX_AUTH_PATH = codex_home() / "auth.json"
 PROVIDER_NAME = "cyt"
 CYT_FALLBACK_PROVIDER = "openai"
 MANAGED_START = "# cyt-launch-managed-start"
@@ -348,6 +350,7 @@ def run(
     codex = find_codex()
     inject_auth = use_proxy or switch_provider
     env = build_codex_env(auth_binding=auth_binding if inject_auth else None)
+    reject_cmd_shim_unsafe_args(codex, [*agent_args, *launch_args], label="codex")
     try:
         result = subprocess.run([codex, *agent_args, *launch_args], env=env, check=False)
     except KeyboardInterrupt:

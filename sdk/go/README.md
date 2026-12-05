@@ -12,7 +12,8 @@ GitHub Release / build-c-lib.sh  →  libcyt_indexer + cyt_indexer.h
 ## Prerequisites
 
 - Go 1.25+ with **CGO enabled** (`CGO_ENABLED=1`)
-- C toolchain (same as sdk/c)
+- A C toolchain that cgo supports: gcc or clang on Linux and macOS; on Windows a **MinGW** toolchain
+  ([llvm-mingw](https://github.com/mstorsjo/llvm-mingw) or MinGW-w64, see **Windows** below). cgo cannot use MSVC.
 - Native C library for your platform (see **C native artifacts** below)
 
 ## Quick start
@@ -54,19 +55,29 @@ go tool cyt-native-ensure
 CGO_ENABLED=1 go build ./...
 ```
 
-When the module cache is read-only (typical after `go get`), export linker flags from the cache:
+When the module cache is read-only (typical after `go get`), point cgo at the user cache. `--print-env`
+prints `CGO_CFLAGS=-I<cache>` and `CGO_LDFLAGS=-L<cache>` in the syntax of your shell (`-shell sh|powershell|cmd`,
+detected by default):
 
 ```bash
 eval "$(go tool cyt-native-ensure --print-env)"
 CGO_ENABLED=1 go build ./...
 ```
 
+```powershell
+go tool cyt-native-ensure --print-env | Invoke-Expression
+$env:CGO_ENABLED = '1'; go build ./...
+```
+
 `cyt-native-ensure`:
 
 1. Reuses `target/<triplet>/release/` when developing in this monorepo (after `build-c-lib.sh`)
 2. Otherwise downloads `cyt-indexer-ffi-<triplet>.tar.gz` from GitHub Release matching the SDK version
-3. Verifies `SHA256SUMS` from the same release
-4. Installs into `$XDG_CACHE_HOME/cyt-indexer/<version>/<triplet>/` and copies into `sdk/go/native/<triplet>/` when writable
+3. Verifies `SHA256SUMS` from the same release, and the archive hash passed with `-sha256` / `CYT_NATIVE_SHA256`
+   when given (`SHA256SUMS` comes from the same release, so only an out-of-band hash detects a replaced asset)
+4. On Windows, generates the MinGW import library `libcyt_indexer.a` from `cyt_indexer.dll` with `dlltool`
+5. Installs into the user cache dir (`$XDG_CACHE_HOME/cyt-indexer/<version>/<triplet>/` on Linux) and copies into
+   `sdk/go/native/<triplet>/` when writable
 
 ### Manual download from GitHub Release
 
@@ -87,12 +98,15 @@ Each archive contains:
 
 | File | Purpose |
 | --- | --- |
-| `libcyt_indexer.so` / `.dylib` / `cyt_indexer.dll` | Shared library (C SDK) |
-| `libcyt_indexer.a` / `cyt_indexer.lib` | Static library (Go links via `-lcyt_indexer` from `native/`) |
+| `libcyt_indexer.so` / `.dylib` / `cyt_indexer.dll` | Shared library (C SDK; Windows Go programs load the DLL) |
+| `libcyt_indexer.a` | Static library on Linux/macOS (Go links it via `-lcyt_indexer`) |
+| `cyt_indexer.lib` | MSVC static library on Windows (C SDK with MSVC only; cgo cannot link it) |
 | `cyt_indexer.h` | C header (also published standalone on the release) |
-| `cyt_indexer.dll.lib` | Windows import library (when applicable) |
+| `cyt_indexer.dll.lib` | MSVC import library on Windows |
+| `libcyt_indexer.a` (Windows) | MinGW import library for cgo, when the release includes it (otherwise generated) |
 
-Extract into `sdk/go/native/<triplet>/` or set `CYT_NATIVE_DIR` and use `--print-env`.
+Prefer `cyt-native-ensure` over extracting by hand: it leaves out the files the Go linker must not see
+(shared libraries on Linux/macOS, `cyt_indexer.lib` on Windows) and creates the Windows import library.
 
 Verify with `SHA256SUMS` on the release page.
 
@@ -108,9 +122,9 @@ CGO_ENABLED=1 go test ./...
 
 The Go package searches, in order:
 
-1. `sdk/go/native/<triplet>/` (populated by `cyt-native-ensure`)
-2. `target/<triplet>/release/` (monorepo layout after `build-c-lib.sh`)
-3. `CGO_LDFLAGS` / `CGO_CFLAGS` from `--print-env` (external consumers)
+1. `CGO_LDFLAGS` / `CGO_CFLAGS` from `--print-env` (external consumers; the go command puts them first)
+2. `sdk/go/native/<triplet>/` (populated by `cyt-native-ensure`)
+3. `target/<triplet>/release/` (monorepo layout after `build-c-lib.sh`; Linux and macOS only)
 
 ### Environment variables
 
@@ -119,31 +133,54 @@ The Go package searches, in order:
 | `CGO_ENABLED` | Must be `1` (default off on some platforms) |
 | `CYT_RELEASE_VERSION` | Semver for release download (overrides embedded default) |
 | `CYT_NATIVE_DIR` | Root directory for cached natives (instead of XDG cache) |
-| `CGO_LDFLAGS` / `CGO_CFLAGS` | Set via `eval "$(go tool cyt-native-ensure --print-env)"` when needed |
+| `CYT_NATIVE_SHA256` | Expected SHA-256 of the release archive (same as `-sha256`) |
+| `CGO_LDFLAGS` / `CGO_CFLAGS` | Set via `--print-env` when the SDK comes from the module cache |
 
 `cyt-native-ensure` flags:
 
 | Flag | Description |
 | --- | --- |
-| `-static-only` | Install only static library + header (recommended on macOS; release dylibs embed CI rpaths) |
+| `-static-only` | Install only the static library + header (default on Linux and macOS). Rejected on Windows, where `libcyt_indexer.a` is only an import library for `cyt_indexer.dll` |
+| `-shared` | Also install the shared library (Linux/macOS); the linker then prefers it, so the program needs `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` or an rpath at run time |
+| `-print-env` | Print the commands that set `CGO_CFLAGS` / `CGO_LDFLAGS` |
+| `-shell` | Syntax for `-print-env`: `sh`, `powershell` or `cmd` (default: detect) |
+| `-sha256` | Expected SHA-256 of the release archive, obtained out of band |
 | `-native-dir` | Copy artifacts into a writable directory (default: `sdk/go/native/<triplet>/` when writable) |
 | `-force` | Re-download even if cached artifacts exist |
 
 ### Static vs shared linking
 
-Go prefers **static** `libcyt_indexer.a` when present in the `-L` search path (`native/` or cache).
-The linker falls back to the shared library in `target/<triplet>/release/` for monorepo development.
-C SDK consumers typically use the shared library from the same release archives.
+GNU ld and Apple ld64 pick the **shared** library over `libcyt_indexer.a` when both are in the same `-L`
+directory, and the resulting Go binary has no rpath to find it. That is why `cyt-native-ensure` installs only
+the static archive on Linux and macOS unless you pass `-shared`. C SDK consumers typically use the shared library
+from the same release archives.
+
+### Windows
+
+cgo on Windows drives a MinGW toolchain, never MSVC:
+
+1. Install [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) (x64 and ARM64) or MinGW-w64 (x64) and put its
+   `bin` on `PATH`. It provides the C compiler and the `dlltool` that `cyt-native-ensure` uses to create
+   `libcyt_indexer.a`, the MinGW import library for `cyt_indexer.dll`.
+2. Set `CGO_ENABLED=1` and `CC=x86_64-w64-mingw32-gcc` (or `aarch64-w64-mingw32-clang` on ARM64).
+3. Run `go tool cyt-native-ensure`. It installs `cyt_indexer.dll`, `libcyt_indexer.a` and the header, and leaves out
+   the MSVC static `cyt_indexer.lib`, which MinGW cannot link. There is no MinGW-compatible static archive, so
+   `-static-only` exits with an error on Windows instead of installing an import library without its DLL.
+4. At run time, `cyt_indexer.dll` must be next to your `.exe` or on `PATH`. The DLL is built with MSVC, so the
+   [Microsoft Visual C++ Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist) must be
+   installed on the target machine.
 
 ### Troubleshooting
 
 | Problem | Fix |
 | --- | --- |
-| `cannot find -lcyt_indexer` | Run `go tool cyt-native-ensure` or build with `build-c-lib.sh` |
+| `cannot find -lcyt_indexer` | Run `go tool cyt-native-ensure`; with a read-only module cache also apply `--print-env` |
+| `error while loading shared libraries: libcyt_indexer.so` / `dyld: Library not loaded` | A shared library was linked: rerun `cyt-native-ensure` without `-shared`, or set `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` |
 | Release download 404 | Ensure the GitHub Release exists for your SDK version; C FFI publish runs after crates.io |
 | Checksum error | Re-download; confirm `SHA256SUMS` matches the release |
 | `CGO_ENABLED=0` | Export `CGO_ENABLED=1` |
-| Windows link errors | Use MSVC toolchain; ensure `cyt_indexer.lib` is in `native/<triplet>/` |
+| Windows link errors (`undefined reference`, MSVC CRT symbols) | Use a MinGW toolchain (see **Windows**); make sure `dlltool` is on `PATH` and rerun `cyt-native-ensure -force` so `native/<triplet>/` holds `libcyt_indexer.a` |
+| Windows program exits at start | Put `cyt_indexer.dll` next to the `.exe` or on `PATH`; install the VC++ Redistributable |
 
 ### Monorepo developers
 

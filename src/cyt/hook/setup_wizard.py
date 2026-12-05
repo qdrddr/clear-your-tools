@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import re
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -44,7 +46,6 @@ from cyt.hook.cli_invocation import (
     is_dev_cyt_hook_command,
     is_hook_shell_wrapper_command,
     prefix_agent_hook_command,
-    prefix_command_env,
     remove_hook_shell_wrappers,
     use_hook_shell_wrappers,
 )
@@ -52,13 +53,23 @@ from cyt.hook.install_scope import CytInstallScope
 from cyt.launch.inject_via_prompt import ensure_hook_inject_via
 from cyt.mcpc.readiness import report_mcpc_hook_readiness
 from cyt.platform.compat import is_windows
-from cyt.proxy.setup_wizard import _prompt, _prompt_choice, _prompt_yes_no, parse_path_list
+from cyt.proxy.setup_wizard import _prompt as _wizard_prompt
+from cyt.proxy.setup_wizard import _prompt_choice as _wizard_prompt_choice
+from cyt.proxy.setup_wizard import _prompt_yes_no as _wizard_prompt_yes_no
+from cyt.proxy.setup_wizard import parse_path_list
 from cyt.skills.directories import merge_skills_directory_lists
 from cyt.tools.hook_setup import prompt_tools_hook_config
+from cyt_client.agent_home import relocate_agent_home_path
+from cyt_client.hook_executable import unquote_hook_command
 from cyt_client.hook_invocation import (
     CURSOR_POST_TOOL_DEFINITIONS_MATCHER,
     CURSOR_POST_TOOL_EXAMPLES_MATCHER,
     CURSOR_POST_TOOL_MATCHER,
+)
+from cyt_client.pairing import (
+    ConfigFileError,
+    atomic_write_config_text,
+    read_json_config_object,
 )
 
 __all__ = [
@@ -66,9 +77,11 @@ __all__ = [
 ]
 
 CLAUDE_SETTINGS_PATH = Path("~/.claude/settings.json")
+_DEFAULT_CLAUDE_SETTINGS_PATH = CLAUDE_SETTINGS_PATH
 CODEX_HOOKS_PATH = Path("~/.codex/hooks.json")
 CURSOR_HOOKS_PATH = Path("~/.cursor/hooks.json")
 CLAUDE_SKILLS_DIR = Path("~/.claude/skills")
+_DEFAULT_CLAUDE_SKILLS_DIR = CLAUDE_SKILLS_DIR
 CODEX_SKILLS_DIR = Path("~/.codex/skills")
 CURSOR_SKILLS_DIR = Path("~/.cursor/skills")
 HOOK_EVENT_NAME = "UserPromptSubmit"
@@ -125,6 +138,75 @@ HOOK_STDIN_VERIFY_ONLY_TEST_PAYLOAD: dict[str, Any] = {
 }
 
 
+# Non-interactive opt-in for prompts whose "yes" rewrites agent MCP configs.
+CYT_HOOK_ASSUME_YES_ENV = "CYT_HOOK_ASSUME_YES"
+
+
+def _claude_settings_path() -> Path:
+    """Claude Code ``settings.json``; honors ``CLAUDE_CONFIG_DIR`` like Claude Code does."""
+    return relocate_agent_home_path(CLAUDE_SETTINGS_PATH) or CLAUDE_SETTINGS_PATH.expanduser()
+
+
+def _codex_hooks_path() -> Path:
+    """Codex ``hooks.json``, under ``CODEX_HOME`` when that is set."""
+    return relocate_agent_home_path(CODEX_HOOKS_PATH) or CODEX_HOOKS_PATH.expanduser()
+
+
+def _claude_skills_dir() -> Path:
+    """Claude Code skills directory, under ``CLAUDE_CONFIG_DIR`` when that is set."""
+    return relocate_agent_home_path(CLAUDE_SKILLS_DIR) or CLAUDE_SKILLS_DIR
+
+
+def _codex_skills_dir() -> Path:
+    """Codex skills directory, under ``CODEX_HOME`` when that is set."""
+    return relocate_agent_home_path(CODEX_SKILLS_DIR) or CODEX_SKILLS_DIR
+
+
+def _report_prompt_eof() -> None:
+    print("\n(no input available on stdin; using the default)", file=sys.stderr)
+
+
+def _prompt(text: str, default: str | None = None) -> str:
+    """Wizard prompt that falls back to *default* when stdin is closed (CI, ``< /dev/null``)."""
+    try:
+        return _wizard_prompt(text, default)
+    except EOFError:
+        _report_prompt_eof()
+        return default or ""
+
+
+def _prompt_yes_no(text: str, *, default_yes: bool = True) -> bool:
+    try:
+        return _wizard_prompt_yes_no(text, default_yes=default_yes)
+    except EOFError:
+        _report_prompt_eof()
+        return default_yes
+
+
+def _prompt_choice[ChoiceT: str](
+    text: str,
+    choices: list[ChoiceT],
+    default_index: int = 0,
+) -> ChoiceT:
+    try:
+        return _wizard_prompt_choice(text, choices, default_index)
+    except EOFError:
+        _report_prompt_eof()
+        return choices[default_index]
+
+
+def _hook_assume_yes(assume_yes: bool) -> bool:
+    return assume_yes or os.environ.get(CYT_HOOK_ASSUME_YES_ENV, "").strip() == "1"
+
+
+def _powershell_call_command(command: str) -> str:
+    """Render *command* so PowerShell runs it as a pipeline element (``&`` call operator)."""
+    stripped = command.strip()
+    if " " in stripped and not stripped.startswith('"') and is_hook_shell_wrapper_command(stripped):
+        stripped = f'"{stripped}"'
+    return f"& {stripped}"
+
+
 def format_hook_stdin_test_command(
     *,
     debug: bool = False,
@@ -134,8 +216,9 @@ def format_hook_stdin_test_command(
 ) -> str:
     """Return a copy-paste shell snippet that pipes anonymized hook JSON to ``cyt-client``."""
     command = cyt_client_command(invocation=invocation)
-    if debug:
-        command = prefix_command_env({"CYT_HOOK_DEBUG": "1"}, command)
+    # cyt-client only enables hook diagnostics through its --debug flag. It is appended after
+    # quoting, so it never ends up inside a quoted executable path.
+    debug_suffix = " --debug" if debug else ""
     payload = _hook_stdin_test_payload(
         verify_only=verify_only,
         selected_agents=selected_agents or [],
@@ -146,12 +229,13 @@ def format_hook_stdin_test_command(
             (
                 "@'",
                 payload_json,
-                f"'@ | {command}",
+                # A quoted executable path is only a pipeline command behind the call operator.
+                f"'@ | {_powershell_call_command(command)}{debug_suffix}",
             ),
         )
     return "\n".join(
         (
-            f"cat <<'EOF' | {command}",
+            f"cat <<'EOF' | {command}{debug_suffix}",
             payload_json,
             "EOF",
         ),
@@ -206,7 +290,7 @@ def _print_hook_stdin_test_example(
     print()
     print("Hook JSON output is written to stdout.")
     if debug:
-        print("Set CYT_HOOK_DEBUG=1 to enable extra diagnostics on the hook server.")
+        print("The --debug flag enables extra diagnostics on the hook server.")
 
 
 def _print_hook_uninstall_instructions() -> None:
@@ -453,7 +537,8 @@ def _cursor_hooks_need_wrapper_refresh(
     for command in existing_commands:
         if not is_hook_shell_wrapper_command(command):
             continue
-        if not Path(command.strip()).is_file():
+        # Wrapper paths with spaces are written quoted (quote_hook_script_path).
+        if not Path(unquote_hook_command(command)).is_file():
             return True
     return False
 
@@ -523,9 +608,9 @@ def default_hook_skills_directories(
 ) -> list[str]:
     agent_defaults: list[str] = []
     if include_claude:
-        agent_defaults.append(CLAUDE_SKILLS_DIR.as_posix())
+        agent_defaults.append(_claude_skills_dir().as_posix())
     if include_codex:
-        agent_defaults.append(CODEX_SKILLS_DIR.as_posix())
+        agent_defaults.append(_codex_skills_dir().as_posix())
     if include_cursor:
         agent_defaults.append(CURSOR_SKILLS_DIR.as_posix())
 
@@ -795,6 +880,82 @@ def _ensure_workspace_skills_config_for_hook() -> None:
         print(f"Updated workspace skills config in {config_path} (.agents/skills)")
 
 
+_WINDOWS_AGENT_WRAPPER_AGENTS: frozenset[str] = frozenset({"claude", "codex"})
+# Paths made only of these characters mean the same thing to Git Bash and cmd.exe unquoted.
+_SHELL_NEUTRAL_PATH_RE = re.compile(r"[A-Za-z0-9_.:/+@-]+")
+
+
+def _bash_and_cmd_script_path(path: Path) -> str:
+    """Render a ``.cmd`` path that both Git Bash (``bash -c``) and ``cmd /c`` can run.
+
+    Forward slashes survive bash (backslashes would be eaten) and cmd.exe accepts them in a
+    command path. Paths with spaces or shell metacharacters are double-quoted.
+    """
+    text = path.as_posix()
+    if _SHELL_NEUTRAL_PATH_RE.fullmatch(text):
+        return text
+    return f'"{text}"'
+
+
+def _windows_agent_wrapper_names(invocation: HookCliInvocation) -> tuple[str, str]:
+    from cyt_client.hook_invocation import (
+        WINDOWS_CLIENT_DEV_WRAPPER,
+        WINDOWS_CLIENT_WRAPPER,
+        WINDOWS_DAEMON_START_DEV_WRAPPER,
+        WINDOWS_DAEMON_START_WRAPPER,
+    )
+
+    if invocation.is_dev:
+        return WINDOWS_CLIENT_DEV_WRAPPER, WINDOWS_DAEMON_START_DEV_WRAPPER
+    return WINDOWS_CLIENT_WRAPPER, WINDOWS_DAEMON_START_WRAPPER
+
+
+def _windows_agent_hook_wrapper_command(
+    *,
+    agent: AgentName,
+    hook_env: dict[str, str],
+    invocation: HookCliInvocation | None,
+    daemon: bool,
+    install_wrappers: bool,
+) -> str:
+    """Write ``~/.<agent>/hooks/cyt/<wrapper>.cmd`` and return the hook command for it.
+
+    Claude Code runs Windows hooks through Git Bash, which mangles an inline ``cmd /c`` line
+    (``/c`` path conversion, eaten backslashes, nested quotes). A ``.cmd`` wrapper carries
+    the env itself, and its forward-slash path runs from bash and from cmd.exe alike. The
+    wrapper lives in the agent's own hooks dir, so its baked-in env never clobbers Cursor's.
+    """
+    from cyt_client.hook_invocation import _write_windows_wrapper, agent_hooks_cyt_dir
+
+    resolved = invocation or detect_hook_cli_invocation()
+    client_name, daemon_name = _windows_agent_wrapper_names(resolved)
+    path = agent_hooks_cyt_dir(agent) / (daemon_name if daemon else client_name)
+    if install_wrappers:
+        inner = (
+            cyt_daemon_start_command(invocation=resolved)
+            if daemon
+            else cyt_client_command(invocation=resolved)
+        )
+        _write_windows_wrapper(path, inner, env=hook_env)
+    return _bash_and_cmd_script_path(path)
+
+
+def _remove_windows_agent_hook_wrappers(agent: HookAgentName) -> list[Path]:
+    """Delete the per-agent ``.cmd`` hook wrappers written for Claude Code / Codex."""
+    from cyt_client.hook_invocation import _WINDOWS_HOOK_WRAPPER_NAMES, agent_hooks_cyt_dir
+
+    if agent not in _WINDOWS_AGENT_WRAPPER_AGENTS:
+        return []
+    removed: list[Path] = []
+    cyt_dir = agent_hooks_cyt_dir(agent)
+    for name in _WINDOWS_HOOK_WRAPPER_NAMES:
+        path = cyt_dir / name
+        if path.is_file():
+            path.unlink()
+            removed.append(path)
+    return removed
+
+
 def _finalize_hook_command(
     *,
     agent: AgentName | None,
@@ -805,6 +966,19 @@ def _finalize_hook_command(
     install_wrappers: bool = True,
 ) -> str:
     hook_env = agent_hook_command_env(agent=agent if set_launch_agent else None)
+    if (
+        agent is not None
+        and agent in _WINDOWS_AGENT_WRAPPER_AGENTS
+        and not use_cursor_wrappers
+        and is_windows()
+    ):
+        return _windows_agent_hook_wrapper_command(
+            agent=agent,
+            hook_env=hook_env,
+            invocation=invocation,
+            daemon=daemon,
+            install_wrappers=install_wrappers,
+        )
     if daemon:
         if use_cursor_wrappers:
             command = cursor_hook_daemon_start_command(
@@ -914,12 +1088,21 @@ def _is_legacy_cyt_hook_stdin_command(command: str) -> bool:
     )
 
 
+# Executable tokens as CYT writes them: bare, absolute POSIX path, or a quoted Windows path
+# such as ``cmd /c set CYT_WORKSPACE=... && "C:\Users\me\.local\bin\cyt-client.exe"``.
+_EXECUTABLE_SUFFIX_RE = r"(?:\.(?:exe|cmd|bat))?"
+_CYT_CLIENT_EXECUTABLE_RE = re.compile(
+    rf"""(?:^|[\s"'/\\]){re.escape(CYT_CLIENT_COMMAND)}{_EXECUTABLE_SUFFIX_RE}(?=$|[\s"'])""",
+    re.IGNORECASE,
+)
+_CYT_HOOK_SUBCOMMAND_RE = re.compile(
+    rf"""(?:^|[\s"'/\\])cyt{_EXECUTABLE_SUFFIX_RE}["']?\s+hook(?=$|[\s"'])""",
+    re.IGNORECASE,
+)
+
+
 def _command_invokes_cyt_client(command: str) -> bool:
-    normalized = command.strip()
-    if normalized == CYT_CLIENT_COMMAND or normalized.endswith(f" {CYT_CLIENT_COMMAND}"):
-        return True
-    parts = normalized.split()
-    return bool(parts) and Path(parts[-1]).name == CYT_CLIENT_COMMAND
+    return _CYT_CLIENT_EXECUTABLE_RE.search(command.strip()) is not None
 
 
 def _is_cyt_hook_command(command: object) -> bool:
@@ -942,8 +1125,9 @@ def _is_cyt_hook_command(command: object) -> bool:
         return True
     if "daemon-start.sh" in lowered:
         return True
-    # Agent hooks prefix the command with CYT_LAUNCH_AGENT=...
-    return f" {normalized} ".casefold().find(f" {CYT_HOOK_COMMAND_PREFIX} ") >= 0
+    # Agent hooks prefix the command with CYT_LAUNCH_AGENT=...; installed mode on Windows
+    # (and any path with spaces) writes a quoted absolute ``cyt`` executable.
+    return _CYT_HOOK_SUBCOMMAND_RE.search(normalized) is not None
 
 
 def _collect_cyt_hook_commands(hooks_section: object) -> list[str]:
@@ -1226,9 +1410,15 @@ def _append_hook_entry(
         wrappers = []
         merged[event_name] = wrappers
 
+    # Only reuse a wrapper that fires for every event: a user's matcher-scoped wrapper
+    # (SessionStart "compact", PreCompact "manual", ...) would restrict the CYT hook too.
     target: dict[str, Any] | None = None
     for wrapper in wrappers:
-        if isinstance(wrapper, dict) and isinstance(wrapper.get("hooks"), list):
+        if (
+            isinstance(wrapper, dict)
+            and isinstance(wrapper.get("hooks"), list)
+            and not wrapper.get("matcher")
+        ):
             target = wrapper
             break
     if target is None:
@@ -1292,16 +1482,38 @@ def upsert_cyt_hook(
     return merged, True
 
 
+def _collect_cyt_matcher_commands(
+    hooks_section: dict[str, Any],
+    event_name: str,
+    matcher: str,
+    sibling_matchers: tuple[str, ...],
+) -> tuple[list[str], list[str]]:
+    """Return CYT commands under *matcher* and under matchers CYT does not manage."""
+    matched: list[str] = []
+    stray: list[str] = []
+    wrappers = hooks_section.get(event_name)
+    for wrapper in wrappers if isinstance(wrappers, list) else []:
+        commands = _collect_cyt_hook_commands_for_event({event_name: [wrapper]}, event_name)
+        wrapper_matcher = str(wrapper.get("matcher") or "") if isinstance(wrapper, dict) else ""
+        if wrapper_matcher == matcher:
+            matched.extend(commands)
+        elif wrapper_matcher not in sibling_matchers:
+            stray.extend(commands)
+    return matched, stray
+
+
 def upsert_cyt_matcher_hook(
     hooks_section: dict[str, Any],
     entry: dict[str, Any],
     *,
     event_name: str,
     matcher: str,
+    sibling_matchers: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any], bool]:
+    """Ensure exactly one CYT hook under *matcher*; *sibling_matchers* are other CYT wrappers."""
     merged = copy.deepcopy(hooks_section) if hooks_section else {}
-    existing = _collect_cyt_hook_commands_for_event(merged, event_name)
-    if not _cyt_hook_needs_update(existing, entry):
+    existing, stray = _collect_cyt_matcher_commands(merged, event_name, matcher, sibling_matchers)
+    if not stray and not _cyt_hook_needs_update(existing, entry):
         return merged, False
 
     merged, _ = _remove_cyt_hooks_for_event(merged, event_name)
@@ -1374,6 +1586,7 @@ def merge_cyt_hooks(
         pre_tool_use_entry,
         event_name=PRE_TOOL_USE_EVENT,
         matcher=PRE_TOOL_USE_MATCHER,
+        sibling_matchers=(PRE_TOOL_USE_READ_MATCHER,),
     )
     merged, changed_read = append_cyt_matcher_hook_if_missing(
         merged,
@@ -1426,6 +1639,7 @@ def upsert_cyt_hooks(
         pre_tool_use_entry,
         event_name=PRE_TOOL_USE_EVENT,
         matcher=PRE_TOOL_USE_MATCHER,
+        sibling_matchers=(PRE_TOOL_USE_READ_MATCHER,),
     )
     merged, changed_read = append_cyt_matcher_hook_if_missing(
         merged,
@@ -1568,20 +1782,26 @@ def uninstall_hooks_from_file(
 
 
 def _load_json_object(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return {}
-    raw = path.read_text(encoding="utf-8").strip()
-    if not raw:
-        return {}
-    data = json.loads(raw)
-    if not isinstance(data, dict):
-        raise ValueError(f"{path} must contain a JSON object")
-    return data
+    """Load an agent hook config; exit with a clear message instead of overwriting bad JSON."""
+    try:
+        return read_json_config_object(path)
+    except ConfigFileError as exc:
+        raise SystemExit(f"{exc}; fix or remove it, then re-run.") from exc
+
+
+def _probe_hooks_section(path: Path) -> dict[str, Any] | None:
+    """Return the ``hooks`` object of *path* for read-only checks; warn when it is unreadable."""
+    try:
+        hooks_section = read_json_config_object(path).get("hooks")
+    except ConfigFileError as exc:
+        print(f"cyt: ignoring hook config: {exc}", file=sys.stderr)
+        return None
+    return hooks_section if isinstance(hooks_section, dict) else None
 
 
 def _write_json_object(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    # Agents watch these files: never let them observe a truncated or half-written config.
+    atomic_write_config_text(path, json.dumps(data, indent=2) + "\n")
 
 
 def _finalize_cursor_hooks_payload(
@@ -1715,8 +1935,8 @@ def _agent_hook_label(agent: HookAgentName) -> str:
 
 def _agent_hook_path(agent: HookAgentName) -> Path:
     return {
-        "claude": _agent_config_path(CLAUDE_SETTINGS_PATH),
-        "codex": _agent_config_path(CODEX_HOOKS_PATH),
+        "claude": _claude_settings_path(),
+        "codex": _codex_hooks_path(),
         "cursor": _agent_config_path(CURSOR_HOOKS_PATH),
     }[agent]
 
@@ -2051,8 +2271,15 @@ def _install_nested_hooks_for_targets(
             post_tool_use_entry=post_tool_use_entry,
             pre_compact_entry=pre_compact_entry,
         )
-        needs_update = set(existing_commands) != desired_commands or len(existing_commands) != len(
-            desired_commands,
+        # One command serves several events, so compare per event: an upsert dry run.
+        _merged_preview, needs_update = upsert_cyt_hooks(
+            hooks_section,
+            user_prompt_entry=user_prompt_entry,
+            session_start_entry=session_start_entry,
+            session_end_entry=session_end_entry,
+            pre_tool_use_entry=pre_tool_use_entry,
+            post_tool_use_entry=post_tool_use_entry,
+            pre_compact_entry=pre_compact_entry,
         )
         changed = _install_single_nested_hook_target(
             label,
@@ -2268,15 +2495,31 @@ def _prompt_prevent_hallucinations_inject_via(
     )
 
 
+def _report_mcp_migration_skipped(agent: str) -> None:
+    lines = [
+        f"Skipping MCP backend migration for {agent}: stdin is not a terminal, so the "
+        "prompt cannot be answered.",
+        f"Re-run in an interactive terminal, or set {CYT_HOOK_ASSUME_YES_ENV}=1 to accept it.",
+    ]
+    if is_windows() and os.environ.get("MSYSTEM"):
+        lines.append(
+            "Git Bash (mintty) hides the console from Python: prefix the command with winpty.",
+        )
+    print("\n".join(lines), file=sys.stderr)
+
+
 def _prompt_prevent_hallucinations_mcp_migration(
     agent: HookAgentName,
     *,
     install_scope: CytInstallScope,
+    assume_yes: bool = False,
 ) -> tuple[bool, bool]:
     if not sys.stdin.isatty():
-        migrate_user = True
-        migrate_workspace = install_scope.has_workspace
-        return migrate_user, migrate_workspace
+        # Migration rewrites the agent's MCP config: never do it on an unanswered default.
+        if _hook_assume_yes(assume_yes):
+            return True, install_scope.has_workspace
+        _report_mcp_migration_skipped(agent)
+        return False, False
     print(f"\n--- Migrate ({agent}) user-global MCP config ---")
     migrate_user = _prompt_yes_no(
         "Migrate user-global MCP backends and install cyt-mcp-usr?",
@@ -2352,8 +2595,9 @@ def _apply_prevent_hallucinations_config(
     *,
     agents: list[HookAgentName],
     install_scope: CytInstallScope | None = None,
+    assume_yes: bool = False,
 ) -> dict[str, Any]:
-    from cyt.config import save_user_config, sync_config_in_place
+    from cyt.config import deep_merge, save_user_config, sync_config_in_place
     from cyt.hook.install_scope import CytInstallScope
     from cyt.tools.cyt_mcp_setup import (
         has_migratable_mcp_backends,
@@ -2371,15 +2615,18 @@ def _apply_prevent_hallucinations_config(
             if name not in agents:
                 continue
             inject_map[name] = _prompt_prevent_hallucinations_inject_via(name, config)
-    overlay = {
-        **build_defaults_hallucination_gate_overlay(enabled=True),
-        "skills": {
-            "enabled": False,
+    # Deep merge: the cursor rule-file and inject_via overlays both live under "agents".
+    overlay = deep_merge(
+        {
+            **build_defaults_hallucination_gate_overlay(enabled=True),
+            "skills": {
+                "enabled": False,
+            },
+            **build_cursor_rule_file_overlay(enabled=False),
+            "tools": {"enabled": False},
         },
-        **build_cursor_rule_file_overlay(enabled=False),
-        **build_agents_inject_via_overlay(inject_map),
-        "tools": {"enabled": False},
-    }
+        build_agents_inject_via_overlay(inject_map),
+    )
     save_user_config(config_path, overlay, apply_bundled_sections=False)
     sync_config_in_place(config, config_path)
 
@@ -2404,6 +2651,7 @@ def _apply_prevent_hallucinations_config(
         migrate_user, migrate_workspace = _prompt_prevent_hallucinations_mcp_migration(
             agent,
             install_scope=scope,
+            assume_yes=assume_yes,
         )
         if migrate_user or migrate_workspace:
             setup_cyt_mcp_for_agent(
@@ -2491,6 +2739,7 @@ def _load_hook_setup_config(
     selected_agents: list[HookAgentName],
     prevent_hallucinations: bool,
     install_scope: CytInstallScope | None = None,
+    assume_yes: bool = False,
 ) -> dict[str, Any]:
     config = load_config(config_path)
     if prevent_hallucinations:
@@ -2499,6 +2748,7 @@ def _load_hook_setup_config(
             config,
             agents=selected_agents,
             install_scope=install_scope,
+            assume_yes=assume_yes,
         )
     config = _apply_injection_hook_config(
         resolved_config_path,
@@ -2646,8 +2896,13 @@ def run_hook_setup(
     agents: list[HookAgentName] | None = None,
     prevent_hallucinations: bool = False,
     workspace: Path | None = None,
+    assume_yes: bool = False,
 ) -> None:
-    """Install CYT agent hooks and ensure runtime credentials."""
+    """Install CYT agent hooks and ensure runtime credentials.
+
+    *assume_yes* accepts prompts that cannot be answered because stdin is not a terminal
+    and whose "yes" rewrites agent MCP configs (same as ``CYT_HOOK_ASSUME_YES=1``).
+    """
     selected_agents = _resolve_hook_setup_agents(agents)
     if len(selected_agents) == 1:
         print(f"CYT hook setup ({selected_agents[0]})\n")
@@ -2677,6 +2932,7 @@ def run_hook_setup(
         selected_agents=selected_agents,
         prevent_hallucinations=prevent_hallucinations,
         install_scope=install_scope,
+        assume_yes=assume_yes,
     )
 
     nested_targets, cursor_targets, include_claude, include_codex, include_cursor = (
@@ -2741,23 +2997,23 @@ def run_hook_setup(
 def cyt_hooks_installed() -> bool:
     """Return True when any agent config file contains CYT hooks."""
     for path in (
-        _agent_config_path(CLAUDE_SETTINGS_PATH),
-        _agent_config_path(CODEX_HOOKS_PATH),
+        _claude_settings_path(),
+        _codex_hooks_path(),
         _agent_config_path(CURSOR_HOOKS_PATH),
     ):
         if not path.is_file():
             continue
-        hooks_section = _load_json_object(path).get("hooks")
-        if isinstance(hooks_section, dict) and cyt_hook_command_exists(hooks_section):
+        hooks_section = _probe_hooks_section(path)
+        if hooks_section is not None and cyt_hook_command_exists(hooks_section):
             return True
     return False
 
 
 def _agent_hooks_config_path(agent: str) -> Path | None:
     if agent == "claude":
-        return _agent_config_path(CLAUDE_SETTINGS_PATH)
+        return _claude_settings_path()
     if agent == "codex":
-        return _agent_config_path(CODEX_HOOKS_PATH)
+        return _codex_hooks_path()
     if agent == "cursor":
         return _agent_config_path(CURSOR_HOOKS_PATH)
     return None
@@ -2768,8 +3024,8 @@ def pre_tool_use_hooks_installed(agent: str) -> bool:
     path = _agent_hooks_config_path(agent)
     if path is None or not path.is_file():
         return False
-    hooks_section = _load_json_object(path).get("hooks")
-    if not isinstance(hooks_section, dict):
+    hooks_section = _probe_hooks_section(path)
+    if hooks_section is None:
         return False
     event_name = CURSOR_PRE_TOOL_EVENT if agent == "cursor" else PRE_TOOL_USE_EVENT
     commands = _collect_cyt_hook_commands_for_event(hooks_section, event_name)
@@ -2806,19 +3062,57 @@ def ensure_pre_tool_hooks_for_launch(agent: AgentName, *, quiet: bool = False) -
     return changed
 
 
+def _remove_workspace_terminal_env(
+    scope: CytInstallScope,
+    selected_agents: list[HookAgentName],
+) -> bool:
+    """Drop the ``CYT_WORKSPACE`` terminal env keys once every agent is being uninstalled."""
+    from cyt.hook.workspace_resolution import remove_vscode_terminal_workspace_env
+
+    if scope.workspace_root is None or not scope.has_workspace:
+        return False
+    if set(selected_agents) != {"claude", "codex", "cursor"}:
+        return False
+    if not remove_vscode_terminal_workspace_env(scope.workspace_root):
+        return False
+    settings_path = scope.workspace_root / ".vscode" / "settings.json"
+    print(f"Removed CYT_WORKSPACE terminal env from {settings_path}")
+    return True
+
+
+def _hook_uninstall_scope(
+    *,
+    workspace: Path | None = None,
+    workspace_root: Path | None = None,
+) -> CytInstallScope:
+    """Resolve the workspace to revert the way ``cyt hook`` setup resolved it.
+
+    See :func:`~cyt.hook.workspace_resolution.resolve_hook_uninstall_workspace_root`: the
+    ``uv --directory`` wrapper makes the process cwd the cyt checkout, so cwd alone would
+    miss the consumer project (or revert the checkout instead).
+    """
+    from cyt.hook.workspace_resolution import resolve_hook_uninstall_workspace_root
+
+    if workspace_root is not None:
+        return CytInstallScope.from_consumer_root(workspace_root)
+    try:
+        root = resolve_hook_uninstall_workspace_root(workspace=workspace)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    return CytInstallScope.from_consumer_root(root)
+
+
 def run_hook_uninstall_workspace(
     *,
     agents: list[HookAgentName] | None = None,
     workspace_root: Path | None = None,
+    workspace: Path | None = None,
 ) -> None:
     """Restore workspace-scoped agent MCP configs from cyt backend defs."""
-    from cyt.hook.install_scope import CytInstallScope
     from cyt.tools.cyt_mcp_setup import restore_workspace_cyt_mcp_for_agent
 
     selected_agents = _resolve_hook_setup_agents(agents)
-    scope = CytInstallScope(
-        workspace_root=workspace_root or CytInstallScope.from_cwd().workspace_root,
-    )
+    scope = _hook_uninstall_scope(workspace=workspace, workspace_root=workspace_root)
     if not scope.has_workspace:
         print("No workspace project detected; nothing to uninstall.")
         return
@@ -2828,6 +3122,8 @@ def run_hook_uninstall_workspace(
     for agent in selected_agents:
         if restore_workspace_cyt_mcp_for_agent(agent, scope):
             any_changed = True
+    if _remove_workspace_terminal_env(scope, selected_agents):
+        any_changed = True
 
     if any_changed:
         print("\nRestart your agent so MCP changes take effect.")
@@ -2835,38 +3131,54 @@ def run_hook_uninstall_workspace(
         print("\nNo workspace MCP files were modified.")
 
 
-def run_hook_uninstall(*, agents: list[HookAgentName] | None = None) -> None:
-    """Remove CYT agent hooks and restore migrated MCP configs."""
-    from cyt.hook.install_scope import CytInstallScope
+def _uninstall_agent_hook_entries(agent: HookAgentName, label: str) -> bool:
+    """Remove CYT entries from *agent*'s hook config (and its Windows wrappers)."""
+    changed = False
+    path = _agent_hook_path(agent)
+    if not path.is_file():
+        print(f"{label}: skipped ({path} not found)")
+    elif uninstall_hooks_from_file(path, preserve_empty_hooks_object=agent == "cursor"):
+        print(f"{label}: removed CYT hook from {path}")
+        changed = True
+    else:
+        print(f"{label}: no CYT hook in {path}")
+    agent_wrappers = _remove_windows_agent_hook_wrappers(agent)
+    if agent_wrappers:
+        print(f"{label}: removed {len(agent_wrappers)} hook wrapper(s)")
+    return changed
+
+
+def run_hook_uninstall(
+    *,
+    agents: list[HookAgentName] | None = None,
+    workspace: Path | None = None,
+) -> None:
+    """Remove CYT agent hooks and restore migrated MCP configs (user and workspace)."""
     from cyt.tools.cyt_mcp_setup import (
         restore_user_cyt_mcp_for_agent,
         restore_workspace_cyt_mcp_for_agent,
     )
 
     selected_agents = _resolve_hook_setup_agents(agents)
-    scope = CytInstallScope.from_cwd()
 
     if len(selected_agents) == 1:
         print(f"CYT hook uninstall ({selected_agents[0]})\n")
     else:
         print("CYT hook uninstall\n")
 
+    scope = _hook_uninstall_scope(workspace=workspace)
+    if scope.workspace_root is not None:
+        print(f"Workspace: {scope.workspace_root}\n")
+    else:
+        print(
+            "No workspace project detected: reverting user-scoped MCP configs only "
+            "(pass --workspace PATH to also revert a project).\n",
+        )
+
     any_changed = False
     for agent in selected_agents:
         label = _agent_hook_label(agent)
-        path = _agent_hook_path(agent)
-        if not path.is_file():
-            print(f"{label}: skipped ({path} not found)")
-        else:
-            preserve_empty_hooks_object = agent == "cursor"
-            if uninstall_hooks_from_file(
-                path,
-                preserve_empty_hooks_object=preserve_empty_hooks_object,
-            ):
-                print(f"{label}: removed CYT hook from {path}")
-                any_changed = True
-            else:
-                print(f"{label}: no CYT hook in {path}")
+        any_changed = _uninstall_agent_hook_entries(agent, label) or any_changed
 
         if restore_user_cyt_mcp_for_agent(agent, scope):
             print(f"{label}: restored user MCP config")
@@ -2880,6 +3192,8 @@ def run_hook_uninstall(*, agents: list[HookAgentName] | None = None) -> None:
         removed = remove_hook_shell_wrappers()
         if removed:
             print(f"Cursor: removed {len(removed)} hook wrapper(s)")
+
+    any_changed = _remove_workspace_terminal_env(scope, selected_agents) or any_changed
 
     if any_changed:
         print("\nRestart your agent so hook and MCP changes take effect.")

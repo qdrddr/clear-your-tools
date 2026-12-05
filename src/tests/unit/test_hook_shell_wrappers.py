@@ -144,9 +144,12 @@ def test_cursor_hook_entries_avoid_fish_breaking_inline_prefix(
             assert_wrapper_command_is_fish_safe(command)
 
     session_commands = [entry["command"] for entry in entries["session_start"]]
-    assert any(
-        str(command).endswith("cyt-hook-daemon-start-dev.sh") for command in session_commands
+    daemon_suffix = (
+        "cyt-hook-daemon-start-dev.cmd"
+        if sys.platform == "win32"
+        else "cyt-hook-daemon-start-dev.sh"
     )
+    assert any(str(command).endswith(daemon_suffix) for command in session_commands)
     assert any(str(command).endswith(wrapper_suffix()) for command in session_commands)
 
 
@@ -376,11 +379,9 @@ def test_remove_hook_shell_wrappers_removes_unix_scripts(
     monkeypatch.setattr("cyt.hook.cli_invocation.cursor_hooks_dir", lambda: hooks_dir)
     install_dev_hook_wrappers(hooks_dir, monkeypatch=monkeypatch)
     removed = remove_hook_shell_wrappers()
-    if sys.platform == "win32":
-        assert removed == []
-    else:
-        assert removed
-        assert not any(hooks_dir.iterdir())
+    # Each platform removes its own wrapper flavour (.cmd on Windows, .sh elsewhere).
+    assert removed
+    assert not any(hooks_dir.iterdir())
 
 
 def test_install_dev_hook_wrappers_writes_executable_bash_script(
@@ -393,7 +394,9 @@ def test_install_dev_hook_wrappers_writes_executable_bash_script(
 
     if sys.platform == "win32":
         assert client.name.endswith(".cmd")
-        assert "EnableDelayedExpansion" in text
+        # Delayed expansion would eat "!" in paths and values.
+        assert "DisableDelayedExpansion" in text
+        assert "EnableDelayedExpansion" not in text
     else:
         assert client.name.endswith(".sh")
         assert text.startswith("#!/usr/bin/env bash")

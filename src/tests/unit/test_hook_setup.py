@@ -166,7 +166,7 @@ def test_format_hook_stdin_test_command_uses_anonymized_payload() -> None:
     client_cmd = cyt_client_command()
     if sys.platform == "win32":
         assert command.startswith("@'")
-        assert f"'@ | {client_cmd}" in command
+        assert f"'@ | & {client_cmd}" in command
     else:
         assert f"cat <<'EOF' | {client_cmd}" in command
     assert "019ebcaf" not in command
@@ -199,12 +199,10 @@ def test_format_hook_stdin_test_command_verify_only_cursor_uses_user_prompt_subm
 
 def test_format_hook_stdin_test_command_includes_debug_flag() -> None:
     command = hook_setup.format_hook_stdin_test_command(debug=True)
-    client_cmd = prefix_command_env({"CYT_HOOK_DEBUG": "1"}, cyt_client_command())
 
-    if sys.platform == "win32":
-        assert "CYT_HOOK_DEBUG=1" in command
-    else:
-        assert client_cmd in command
+    # cyt-client reads --debug, not a CYT_HOOK_DEBUG env var.
+    assert f"{cyt_client_command()} --debug" in command
+    assert "CYT_HOOK_DEBUG" not in command
 
 
 def test_build_hook_skills_config_overlay_returns_none_when_already_configured() -> None:
@@ -289,9 +287,11 @@ def test_cyt_hook_entry_sets_launch_agent_when_requested() -> None:
     codex_entry = hook_setup.cyt_client_entry(agent="codex", set_launch_agent=True)
 
     if sys.platform == "win32":
-        assert "CYT_LAUNCH_AGENT=claude" in claude_entry["command"]
-        assert "cyt-client" in claude_entry["command"]
-        assert "CYT_LAUNCH_AGENT=codex" in codex_entry["command"]
+        # Claude/Codex run Windows hooks through Git Bash: the env lives in a .cmd wrapper.
+        for agent, entry in (("claude", claude_entry), ("codex", codex_entry)):
+            wrapper = Path(entry["command"].strip('"'))
+            assert wrapper.name == "cyt-client.cmd"
+            assert f'set "CYT_LAUNCH_AGENT={agent}"' in wrapper.read_text(encoding="utf-8")
     else:
         assert claude_entry["command"] == _expected_client_hook_command(
             agent="claude",
@@ -311,8 +311,12 @@ def test_cyt_daemon_start_entry() -> None:
     )
     entry = hook_setup.cyt_daemon_start_entry(agent="claude", set_launch_agent=True)
     if sys.platform == "win32":
-        assert "CYT_LAUNCH_AGENT=claude" in entry["command"]
-        assert "cyt hook daemon start --unattended" in entry["command"]
+        wrapper = Path(entry["command"].strip('"'))
+        assert wrapper.name == "cyt-hook-daemon-start.cmd"
+        text = wrapper.read_text(encoding="utf-8")
+        assert 'set "CYT_LAUNCH_AGENT=claude"' in text
+        assert "hook daemon start --unattended" in text
+        assert hook_setup._is_cyt_hook_command(entry["command"])
     else:
         assert entry["command"] == _expected_daemon_hook_command(
             agent="claude",
@@ -438,7 +442,8 @@ def test_installed_daemon_restart_command() -> None:
     command = cyt_daemon_restart_command(invocation=invocation)
 
     assert command.endswith("hook daemon restart")
-    assert Path(command.split()[0]).name == "cyt"
+    executable = Path(command.split(" hook ")[0].strip().strip('"'))
+    assert executable.stem.casefold() == "cyt"
 
 
 def test_cyt_client_entry_uses_dev_command_when_invoked_via_script() -> None:
@@ -611,7 +616,8 @@ def test_run_hook_setup_installs_dev_cursor_hooks(
         assert client_wrapper.is_file()
         wrapper_text = client_wrapper.read_text(encoding="utf-8")
         assert " run --directory " in wrapper_text
-        assert "EnableDelayedExpansion" in wrapper_text
+        # Delayed expansion stays off so "!" in paths and values is literal.
+        assert "setlocal DisableDelayedExpansion" in wrapper_text
         assert "CURSOR_PROJECT_DIR" in wrapper_text
         assert str(repo_root) in wrapper_text or "/tmp/clear-your-tools" in wrapper_text
     else:
@@ -1269,9 +1275,14 @@ def test_hook_uninstall_cli_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.argv", ["cyt", "hook", "--uninstall"])
     called: dict[str, object] = {"run": False, "agents": "unset"}
 
-    def fake_run_hook_uninstall(*, agents: list[str] | None = None) -> None:
+    def fake_run_hook_uninstall(
+        *,
+        agents: list[str] | None = None,
+        workspace: Path | None = None,
+    ) -> None:
         called["run"] = True
         called["agents"] = agents
+        called["workspace"] = workspace
 
     monkeypatch.setattr("cyt.hook.setup_wizard.run_hook_uninstall", fake_run_hook_uninstall)
 
@@ -1299,9 +1310,14 @@ def test_hook_uninstall_cli_routing_for_agents(
     monkeypatch.setattr("sys.argv", argv)
     called: dict[str, object] = {"run": False, "agents": "unset"}
 
-    def fake_run_hook_uninstall(*, agents: list[str] | None = None) -> None:
+    def fake_run_hook_uninstall(
+        *,
+        agents: list[str] | None = None,
+        workspace: Path | None = None,
+    ) -> None:
         called["run"] = True
         called["agents"] = agents
+        called["workspace"] = workspace
 
     monkeypatch.setattr("cyt.hook.setup_wizard.run_hook_uninstall", fake_run_hook_uninstall)
 
@@ -1312,12 +1328,47 @@ def test_hook_uninstall_cli_routing_for_agents(
     assert called["agents"] == expected_agents
 
 
+def test_hook_uninstall_cli_passes_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "consumer"
+    workspace.mkdir()
+    called: dict[str, object] = {}
+
+    def fake_uninstall(*, agents: list[str] | None = None, workspace: Path | None = None) -> None:
+        called["uninstall"] = (agents, workspace)
+
+    def fake_uninstall_workspace(
+        *,
+        agents: list[str] | None = None,
+        workspace: Path | None = None,
+    ) -> None:
+        called["uninstall_workspace"] = (agents, workspace)
+
+    monkeypatch.setattr("cyt.hook.setup_wizard.run_hook_uninstall", fake_uninstall)
+    monkeypatch.setattr(
+        "cyt.hook.setup_wizard.run_hook_uninstall_workspace",
+        fake_uninstall_workspace,
+    )
+    from cyt.proxy.cli_impl import main
+
+    monkeypatch.setattr("sys.argv", ["cyt", "hook", "--uninstall", "--workspace", str(workspace)])
+    main()
+    monkeypatch.setattr(
+        "sys.argv",
+        ["cyt", "hook", "cursor", "--uninstall-workspace", "--workspace", str(workspace)],
+    )
+    main()
+
+    assert called["uninstall"] == (None, workspace.resolve())
+    assert called["uninstall_workspace"] == (["cursor"], workspace.resolve())
+
+
 def test_run_hook_uninstall_restores_mcp(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from cyt.hook.install_scope import CytInstallScope
-
     home = tmp_path / "home"
     home.mkdir()
     user_mcp = home / ".cursor" / "mcp.json"
@@ -1354,11 +1405,8 @@ def test_run_hook_uninstall_restores_mcp(
     monkeypatch.setattr(hook_setup, "CURSOR_HOOKS_PATH", cursor_hooks)
     monkeypatch.setattr(hook_setup, "CLAUDE_SETTINGS_PATH", home / "missing" / "settings.json")
     monkeypatch.setattr(hook_setup, "CODEX_HOOKS_PATH", home / "missing" / "hooks.json")
-    monkeypatch.setattr(
-        install_scope.CytInstallScope,
-        "from_cwd",
-        classmethod(lambda cls, *, cwd=None: CytInstallScope(workspace_root=tmp_path.resolve())),
-    )
+    # Uninstall finds the project the way setup does; here from the process cwd.
+    monkeypatch.chdir(tmp_path)
     (tmp_path / ".git").mkdir()
     project_mcp = tmp_path / ".cursor" / "mcp.json"
     project_mcp.parent.mkdir(parents=True)
@@ -1761,6 +1809,7 @@ def test_run_hook_setup_prevent_hallucinations_skips_prompts(
             agents=["cursor"],
             prevent_hallucinations=True,
             workspace=consumer,
+            assume_yes=True,
         )
 
     daemon_start.assert_called_once_with(config_path=config_path, unattended=True)
@@ -2643,8 +2692,6 @@ def test_upsert_cursor_hooks_dev_mode_uses_windows_wrappers_on_windows(
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-only env prefix syntax")
 def test_prefix_command_env_windows_skips_wrapper_and_avoids_nested_quotes() -> None:
-    from cyt.hook.cli_invocation import prefix_command_env
-
     wrapper_command = prefix_command_env(
         {"CYT_LAUNCH_AGENT": "cursor"},
         r"C:\hooks\cyt-client-dev.cmd",
@@ -2652,8 +2699,8 @@ def test_prefix_command_env_windows_skips_wrapper_and_avoids_nested_quotes() -> 
     assert wrapper_command == r"C:\hooks\cyt-client-dev.cmd"
 
     inline_command = prefix_command_env({"CYT_LAUNCH_AGENT": "cursor"}, "cyt-client")
-    assert inline_command == "cmd /c set CYT_LAUNCH_AGENT=cursor && cyt-client"
-    assert 'set "CYT_LAUNCH_AGENT' not in inline_command
+    # The outer quote pair keeps ``&&`` inside the cmd /c argument for any parent shell.
+    assert inline_command == 'cmd /c "set "CYT_LAUNCH_AGENT=cursor" && cyt-client"'
 
 
 def test_is_cyt_hook_command_recognizes_shell_wrapper() -> None:

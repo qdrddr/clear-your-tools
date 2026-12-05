@@ -64,7 +64,7 @@ fn from_index(
 ///
 /// # Errors
 ///
-/// Returns an error when index construction fails without a memory fallback path.
+/// Returns an error only when the in-memory fallback index cannot be built either.
 pub fn build_or_open_bm25_index(
     corpus: &[&str],
     fingerprint: &str,
@@ -118,14 +118,18 @@ pub fn build_or_open_bm25_index(
                 cache_status: CacheStatus::Hit,
             });
         }
-        let index = build_disk_index(corpus, &tantivy_dir)?;
-        let handle = from_index(index, true, CacheStatus::Miss)?;
-        store_tantivy_handle(fingerprint, handle.clone());
-        return Ok(CacheResult {
-            data: handle,
-            disk_backed: true,
-            cache_status: CacheStatus::Miss,
-        });
+        // A failed disk build (stale directory that cannot be removed, files held
+        // open by another process, full disk, ...) falls through to the RAM index.
+        if let Ok(index) = build_disk_index(corpus, &tantivy_dir)
+            && let Ok(handle) = from_index(index, true, CacheStatus::Miss)
+        {
+            store_tantivy_handle(fingerprint, handle.clone());
+            return Ok(CacheResult {
+                data: handle,
+                disk_backed: true,
+                cache_status: CacheStatus::Miss,
+            });
+        }
     }
 
     let index = build_ram_index(corpus)?;

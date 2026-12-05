@@ -9,5 +9,5 @@ resolver = "2"
 strip = false
 
 [patch.crates-io]
-chunk-your-skills = { path = "chunk-your-skills-v2.1.9" }
+chunk-your-skills = { path = "chunk-your-skills-v2.1.11" }
 chunk-your-tools = { path = "chunk-your-tools-v2.3.9" }

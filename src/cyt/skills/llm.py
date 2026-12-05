@@ -61,7 +61,11 @@ def skills_selector_system_prompt(
     return build_skills_selector_system_prompt(soft_budget=resolved_budget)
 
 
-SKILLS_SELECTOR_SYSTEM_PROMPT = skills_selector_system_prompt()
+def __getattr__(name: str) -> str:
+    """Compute ``SKILLS_SELECTOR_SYSTEM_PROMPT`` on access, not at import (reads config)."""
+    if name == "SKILLS_SELECTOR_SYSTEM_PROMPT":
+        return skills_selector_system_prompt()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)

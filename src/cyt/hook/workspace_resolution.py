@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
+import sys
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -438,6 +440,7 @@ _AGENT_HOOKS_HOME: dict[str, str] = {
     "claude": "~/.claude",
     "codex": "~/.codex",
 }
+_DEFAULT_CLAUDE_HOOKS_HOME = _AGENT_HOOKS_HOME["claude"]
 
 
 def _packaged_cyt_uv_wrapper_sources() -> tuple[Path, Path]:
@@ -452,7 +455,11 @@ def agent_cyt_uv_dir(agent: str) -> Path | None:
     home = _AGENT_HOOKS_HOME.get(agent_key)
     if home is None:
         return None
-    return Path(home).expanduser() / "hooks" / "cyt"
+    # Claude Code and Codex read their config (and so the hook commands CYT writes) from
+    # CLAUDE_CONFIG_DIR / CODEX_HOME when those are set.
+    from cyt_client.agent_home import expand_agent_home_path
+
+    return expand_agent_home_path(home) / "hooks" / "cyt"
 
 
 def cyt_uv_wrapper_script_paths(agent: str = "cursor") -> tuple[Path, Path]:
@@ -555,6 +562,7 @@ def ensure_cyt_uv_wrapper_scripts(agent: str = "cursor") -> tuple[Path, Path]:
 
 def hook_setup_workspace_required_message(*, agent: str = "cursor") -> str:
     ps1, sh = cyt_uv_wrapper_script_paths(agent)
+    hook_agent = (agent or "cursor").strip().lower() or "cursor"
     lines = [
         "cyt hook setup requires a consumer workspace. Use one of:",
         "  --workspace <full-absolute-consumer-path>",
@@ -563,10 +571,12 @@ def hook_setup_workspace_required_message(*, agent: str = "cursor") -> str:
         "From the consumer project (wrapper sets CYT_SHELL_WORKSPACE from shell cwd):",
         "  PowerShell:",
         "    cd <consumer-repo>",
-        f"    {ps1} hook cursor",
+        # -File with a quoted path survives spaces in the profile path, and Bypass gets past
+        # the default Restricted execution policy of Windows client editions.
+        f'    powershell -NoProfile -ExecutionPolicy Bypass -File "{ps1}" hook {hook_agent}',
         "  Bash:",
         "    cd <consumer-repo>",
-        f"    {sh} hook cursor",
+        f'    "{sh}" hook {hook_agent}',
     ]
     cyt_root = cyt_package_git_root()
     if cyt_root is not None:
@@ -708,6 +718,49 @@ def resolve_hook_setup_workspace(
     return WorkspaceResolution(root=None, source=None)
 
 
+def resolve_hook_uninstall_workspace_root(*, workspace: Path | None = None) -> Path | None:
+    """Project whose agent MCP configs ``cyt hook --uninstall`` reverts, or ``None``.
+
+    Same sources and order as :func:`resolve_hook_setup_workspace` (``--workspace``, then
+    ``CYT_SHELL_WORKSPACE`` / ``PWD`` / ``OLDPWD``, then ``CYT_WORKSPACE``), so uninstall
+    reverts what setup configured, with these differences:
+
+    - Nothing is written to ``os.environ``: uninstall also runs inside ``cyt launch``.
+    - A home directory or an unusable env value is skipped (with a warning for the latter)
+      and the next source is tried; only an invalid ``--workspace`` raises ``ValueError``.
+    - The process cwd is the last fallback, except when it is the cyt checkout: under the
+      ``uv --directory`` wrapper the cwd is always that checkout, not the user's project.
+    """
+    from cyt.hook.install_scope import is_user_profile_root
+
+    def usable(root: Path | None) -> Path | None:
+        if root is None or is_user_profile_root(root):
+            return None
+        return root
+
+    if workspace is not None:
+        abs_workspace = require_absolute_workspace_dir(workspace, label="--workspace")
+        return usable(_canonical_git_root(abs_workspace))
+
+    for key in (CYT_SHELL_WORKSPACE_ENV, *_SHELL_CWD_FALLBACK_ENV_KEYS, CYT_WORKSPACE_ENV):
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        try:
+            root = usable(_resolved_env_root(raw, label=f"${key}"))
+        except ValueError as exc:
+            print(f"cyt: ignoring ${key}: {exc}", file=sys.stderr)
+            continue
+        if root is not None:
+            return root
+
+    cwd_root = usable(detect_workspace_root())
+    cyt_root = cyt_package_git_root()
+    if cwd_root is not None and cyt_root is not None and cwd_root.resolve() == cyt_root.resolve():
+        return None
+    return cwd_root
+
+
 def _hook_setup_workspace_was_provided(
     *,
     workspace: Path | None,
@@ -806,27 +859,80 @@ _TERMINAL_INTEGRATED_ENV_KEYS: tuple[str, ...] = (
 )
 
 
-def ensure_vscode_terminal_workspace_env(workspace_root: Path) -> bool:
-    """Merge ``CYT_WORKSPACE=${workspaceFolder}`` into ``.vscode/settings.json``.
+_JSONC_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.DOTALL)
+_JSONC_TRAILING_COMMA_RE = re.compile(r'"(?:\\.|[^"\\])*"|,(?=\s*[}\]])', re.DOTALL)
 
-    Writes the base ``terminal.integrated.env`` entry and platform-specific
-    ``terminal.integrated.env.{windows,linux,osx}`` so Option C works in IDE
-    integrated terminals on every OS (Cursor, Claude Code, Codex, etc.).
+
+def _parse_jsonc_object(text: str) -> tuple[dict[str, Any], bool] | None:
+    """Parse VS Code JSONC; return ``(object, had_comments)`` or ``None`` when invalid.
+
+    VS Code ``settings.json`` allows ``//`` and ``/* */`` comments and trailing commas.
+    String literals are matched first so comment markers inside them are left alone.
     """
-    settings_path = workspace_root / ".vscode" / "settings.json"
-    settings_path.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, Any]
-    if settings_path.is_file():
-        import json
+    had_comments = False
 
-        try:
-            raw = json.loads(settings_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError):
-            raw = {}
-        payload = raw if isinstance(raw, dict) else {}
-    else:
-        payload = {}
+    def _drop_comment(match: re.Match[str]) -> str:
+        nonlocal had_comments
+        token = match.group(0)
+        if token.startswith('"'):
+            return token
+        had_comments = True
+        return " "
 
+    def _drop_trailing_comma(match: re.Match[str]) -> str:
+        token = match.group(0)
+        return token if token.startswith('"') else ""
+
+    stripped = _JSONC_TRAILING_COMMA_RE.sub(
+        _drop_trailing_comma,
+        _JSONC_COMMENT_RE.sub(_drop_comment, text),
+    )
+    if not stripped.strip():
+        return {}, had_comments
+    try:
+        raw = json.loads(stripped)
+    except ValueError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    return raw, had_comments
+
+
+def _load_vscode_settings(settings_path: Path) -> tuple[dict[str, Any], bool] | None:
+    """Return ``(settings, rewritable)``; ``None`` when the file must not be touched.
+
+    ``rewritable`` is False when the file has comments: re-serializing would drop them.
+    """
+    try:
+        text = settings_path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, UnicodeDecodeError):
+        return None
+    parsed = _parse_jsonc_object(text)
+    if parsed is None:
+        return None
+    payload, had_comments = parsed
+    return payload, not had_comments
+
+
+def _print_vscode_terminal_env_manual_steps(settings_path: Path, reason: str) -> None:
+    snippet = json.dumps(
+        {
+            key: {CYT_WORKSPACE_ENV: _WORKSPACE_FOLDER_VALUE}
+            for key in _TERMINAL_INTEGRATED_ENV_KEYS
+        },
+        indent=2,
+    )
+    print(
+        f"Not modifying {settings_path} ({reason}).\n"
+        f"Add these entries to it manually so integrated terminals export {CYT_WORKSPACE_ENV}:\n"
+        f"{snippet}",
+        file=sys.stderr,
+    )
+
+
+def _merge_vscode_terminal_env(payload: dict[str, Any]) -> bool:
     changed = False
     for env_key in _TERMINAL_INTEGRATED_ENV_KEYS:
         terminal_env = payload.get(env_key)
@@ -837,11 +943,75 @@ def ensure_vscode_terminal_workspace_env(workspace_root: Path) -> bool:
         terminal_env[CYT_WORKSPACE_ENV] = _WORKSPACE_FOLDER_VALUE
         payload[env_key] = terminal_env
         changed = True
+    return changed
 
-    if not changed:
+
+def _strip_vscode_terminal_env(payload: dict[str, Any]) -> bool:
+    changed = False
+    for env_key in _TERMINAL_INTEGRATED_ENV_KEYS:
+        terminal_env = payload.get(env_key)
+        if not isinstance(terminal_env, dict):
+            continue
+        if terminal_env.get(CYT_WORKSPACE_ENV) != _WORKSPACE_FOLDER_VALUE:
+            continue
+        del terminal_env[CYT_WORKSPACE_ENV]
+        if not terminal_env:
+            del payload[env_key]
+        changed = True
+    return changed
+
+
+def _write_vscode_settings(settings_path: Path, payload: dict[str, Any]) -> None:
+    from cyt_client.pairing import atomic_write_config_text
+
+    atomic_write_config_text(settings_path, json.dumps(payload, indent=2) + "\n")
+
+
+def ensure_vscode_terminal_workspace_env(workspace_root: Path) -> bool:
+    """Merge ``CYT_WORKSPACE=${workspaceFolder}`` into ``.vscode/settings.json``.
+
+    Writes the base ``terminal.integrated.env`` entry and platform-specific
+    ``terminal.integrated.env.{windows,linux,osx}`` so Option C works in IDE
+    integrated terminals on every OS (Cursor, Claude Code, Codex, etc.).
+
+    The file is VS Code JSONC. It is never rewritten when it cannot be parsed, or when it
+    has comments that re-serializing would drop: the manual snippet is printed instead.
+    """
+    settings_path = workspace_root / ".vscode" / "settings.json"
+    loaded = _load_vscode_settings(settings_path)
+    if loaded is None:
+        _print_vscode_terminal_env_manual_steps(settings_path, "it could not be parsed")
         return False
+    payload, rewritable = loaded
+    if not _merge_vscode_terminal_env(payload):
+        return False
+    if not rewritable:
+        _print_vscode_terminal_env_manual_steps(
+            settings_path,
+            "it contains comments that a rewrite would remove",
+        )
+        return False
+    _write_vscode_settings(settings_path, payload)
+    return True
 
-    import json
 
-    settings_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+def remove_vscode_terminal_workspace_env(workspace_root: Path) -> bool:
+    """Remove the ``CYT_WORKSPACE`` terminal env entries added by hook setup."""
+    settings_path = workspace_root / ".vscode" / "settings.json"
+    if not settings_path.is_file():
+        return False
+    loaded = _load_vscode_settings(settings_path)
+    if loaded is None:
+        return False
+    payload, rewritable = loaded
+    if not _strip_vscode_terminal_env(payload):
+        return False
+    if not rewritable:
+        print(
+            f"Not modifying {settings_path} (it contains comments that a rewrite would remove); "
+            f"remove the {CYT_WORKSPACE_ENV} terminal.integrated.env entries manually.",
+            file=sys.stderr,
+        )
+        return False
+    _write_vscode_settings(settings_path, payload)
     return True

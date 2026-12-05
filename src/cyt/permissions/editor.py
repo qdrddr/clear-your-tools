@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
+import os
+import threading
+from collections.abc import Generator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
 
@@ -9,8 +15,10 @@ from cyt.config import save_user_config
 from cyt.permissions.match import (
     format_skill_path_permission_entry,
     normalize_permission_tool_input,
+    normalize_skill_name,
     parse_mcp_deny_entry,
     parse_skill_permission_entry,
+    resolve_gateway_wrapped_tool,
     skill_path_matches_rule,
     split_catalog_tool_name,
 )
@@ -20,7 +28,67 @@ from cyt.permissions.paths import (
     permissions_config_path,
 )
 
+logger = logging.getLogger(__name__)
+
 PermissionKind = Literal["mcp", "skills"]
+
+# Lock files live under the user config dir (never next to a workspace config.yaml,
+# where they could end up committed).
+_LOCK_DIR = Path("~/.config/cyt/locks")
+_LOCK_TIMEOUT_SECONDS = 10.0
+_held_locks = threading.local()
+
+
+def _lock_path_for(path: Path) -> Path:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        resolved = path.expanduser().absolute()
+    digest = hashlib.sha256(os.path.normcase(str(resolved)).encode("utf-8")).hexdigest()
+    return _LOCK_DIR.expanduser() / f"permissions-{digest[:16]}.lock"
+
+
+@contextmanager
+def permissions_file_lock(path: Path) -> Generator[None]:
+    """Serialize read-modify-write of a permissions ``config.yaml`` across processes.
+
+    Re-entrant within a thread. If the lock cannot be taken (read-only config dir,
+    or another writer holds it past the timeout) the update proceeds unlocked with a
+    warning rather than failing the command.
+    """
+    lock_path = _lock_path_for(path)
+    held: set[str] = getattr(_held_locks, "paths", set())
+    _held_locks.paths = held
+    key = str(lock_path)
+    if key in held:
+        yield
+        return
+    from cyt.platform.filelock import acquire_exclusive_file_lock, release_exclusive_file_lock
+
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+", encoding="utf-8")
+    except OSError as exc:
+        logger.warning("could not open permissions lock %s: %s", lock_path, exc)
+        yield
+        return
+    with handle:
+        try:
+            acquire_exclusive_file_lock(handle.fileno(), timeout=_LOCK_TIMEOUT_SECONDS)
+            locked = True
+        except (TimeoutError, OSError) as exc:
+            logger.warning("permissions lock %s not acquired (%s); writing unlocked", key, exc)
+            locked = False
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            if locked:
+                try:
+                    release_exclusive_file_lock(handle.fileno())
+                except OSError:
+                    pass  # closing the handle drops the lock anyway
 
 
 def _overlay_path(
@@ -140,15 +208,17 @@ def _save_lists(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    _current_deny, current_allow = load_permissions_lists(
-        existing,
-        kind=kind,
-        agent_target=agent_target,
-    )
-    merged_allow = allow if allow is not None else current_allow
-    overlay = _build_overlay(kind, agent_target, deny, merged_allow)
-    save_user_config(path, overlay)
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        _current_deny, current_allow = load_permissions_lists(
+            existing,
+            kind=kind,
+            agent_target=agent_target,
+        )
+        merged_allow = allow if allow is not None else current_allow
+        overlay = _build_overlay(kind, agent_target, deny, merged_allow)
+        # save_user_config writes through a temp file + replace (atomic).
+        save_user_config(path, overlay)
     return path
 
 
@@ -188,21 +258,22 @@ def disable_mcp_server(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
-    name = server.strip()
-    if name not in deny:
-        deny.append(name)
-    config_path = _save_lists(
-        scope=scope,
-        kind="mcp",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
-    )
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
+        name = server.strip()
+        if name not in deny:
+            deny.append(name)
+        config_path = _save_lists(
+            scope=scope,
+            kind="mcp",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
+            workspace_root=workspace_root,
+        )
     from cyt.permissions.mcp_defs import set_mcp_server_enabled_flag
 
     set_mcp_server_enabled_flag(
@@ -230,19 +301,20 @@ def enable_mcp_server(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
-    deny = _remove_server_deny_entries(deny, server)
-    config_path = _save_lists(
-        scope=scope,
-        kind="mcp",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
-    )
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
+        deny = _remove_server_deny_entries(deny, server)
+        config_path = _save_lists(
+            scope=scope,
+            kind="mcp",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
+            workspace_root=workspace_root,
+        )
     from cyt.permissions.mcp_defs import set_mcp_server_enabled_flag
 
     set_mcp_server_enabled_flag(
@@ -271,21 +343,22 @@ def disable_mcp_tool(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
-    entry = f"{server.strip()}/{tool.strip()}"
-    if entry not in deny:
-        deny.append(entry)
-    return _save_lists(
-        scope=scope,
-        kind="mcp",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
-    )
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
+        entry = f"{server.strip()}/{tool.strip()}"
+        if entry not in deny:
+            deny.append(entry)
+        return _save_lists(
+            scope=scope,
+            kind="mcp",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
+            workspace_root=workspace_root,
+        )
 
 
 def enable_mcp_tool(
@@ -304,30 +377,35 @@ def enable_mcp_tool(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
-    deny = _remove_tool_deny_entry(deny, server, tool)
-    return _save_lists(
-        scope=scope,
-        kind="mcp",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="mcp", agent_target=agent_target)
+        deny = _remove_tool_deny_entry(deny, server, tool)
+        return _save_lists(
+            scope=scope,
+            kind="mcp",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
+            workspace_root=workspace_root,
+        )
+
+
+def _is_skill_name_deny_entry(entry: str, normalized_name: str) -> bool:
+    rule = parse_skill_permission_entry(entry)
+    return (
+        rule is not None
+        and rule.kind == "name"
+        and normalize_skill_name(rule.value) == normalized_name
     )
 
 
 def _remove_skill_name_deny_entry(deny: list[str], skill_name: str) -> list[str]:
-    target = skill_name.strip()
-    kept: list[str] = []
-    for entry in deny:
-        rule = parse_skill_permission_entry(entry)
-        if rule is not None and rule.kind == "name" and rule.value == target:
-            continue
-        kept.append(entry)
-    return kept
+    # Matching casefolds skill names (is_skill_name_denied), so removal must too.
+    target = normalize_skill_name(skill_name)
+    return [entry for entry in deny if not _is_skill_name_deny_entry(entry, target)]
 
 
 def _remove_skill_path_deny_entry(
@@ -364,24 +442,28 @@ def disable_skill(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="skills", agent_target=agent_target)
-    if skill_path is not None:
-        entry = format_skill_path_permission_entry(skill_path, workspace_root=workspace_root)
-    else:
-        entry = skill_name.strip()
-    if entry not in deny:
-        deny.append(entry)
-    return _save_lists(
-        scope=scope,
-        kind="skills",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
-    )
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="skills", agent_target=agent_target)
+        if skill_path is not None:
+            entry = format_skill_path_permission_entry(skill_path, workspace_root=workspace_root)
+            already_denied = entry in deny
+        else:
+            entry = skill_name.strip()
+            target = normalize_skill_name(entry)
+            already_denied = any(_is_skill_name_deny_entry(item, target) for item in deny)
+        if not already_denied:
+            deny.append(entry)
+        return _save_lists(
+            scope=scope,
+            kind="skills",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
+            workspace_root=workspace_root,
+        )
 
 
 def enable_skill(
@@ -400,30 +482,72 @@ def enable_skill(
         global_config_path=global_config_path,
         workspace_root=workspace_root,
     )
-    existing = _load_config_dict(path)
-    deny, allow = load_permissions_lists(existing, kind="skills", agent_target=agent_target)
-    if skill_path is not None:
-        deny = _remove_skill_path_deny_entry(
-            deny,
-            skill_path,
+    with permissions_file_lock(path):
+        existing = _load_config_dict(path)
+        deny, allow = load_permissions_lists(existing, kind="skills", agent_target=agent_target)
+        if skill_path is not None:
+            deny = _remove_skill_path_deny_entry(
+                deny,
+                skill_path,
+                workspace_root=workspace_root,
+            )
+        else:
+            deny = _remove_skill_name_deny_entry(deny, skill_name)
+        return _save_lists(
+            scope=scope,
+            kind="skills",
+            agent_target=agent_target,
+            deny=deny,
+            allow=allow,
+            agent=agent,
+            global_config_path=global_config_path,
             workspace_root=workspace_root,
         )
-    else:
-        deny = _remove_skill_name_deny_entry(deny, skill_name)
-    return _save_lists(
-        scope=scope,
-        kind="skills",
-        agent_target=agent_target,
-        deny=deny,
-        allow=allow,
-        agent=agent,
-        global_config_path=global_config_path,
-        workspace_root=workspace_root,
-    )
+
+
+def _known_mcp_server_keys(agent: str) -> list[str]:
+    """Configured backend server keys (may contain ``_``); empty when unavailable."""
+    try:
+        from cyt_mcp.config import load_known_mcp_server_keys
+
+        return load_known_mcp_server_keys(agent=agent)
+    except Exception:
+        logger.debug("Could not load MCP server keys for tool name parsing", exc_info=True)
+        return []
+
+
+def _split_mcp_double_underscore_id(value: str) -> tuple[str, str] | None:
+    """Split ``mcp__<server>__<tool>`` on its double underscores.
+
+    That is the only unambiguous server/tool boundary when the server key itself
+    contains ``_`` (``mcp__brave_search__web``).
+    """
+    text = str(value or "").strip()
+    if not text.startswith("mcp__"):
+        return None
+    server, sep, tool = text.removeprefix("mcp__").partition("__")
+    server = server.strip()
+    tool = tool.strip()
+    if not sep or not server or not tool:
+        return None
+    return server, tool
 
 
 def parse_server_tool_arg(value: str, *, agent: str = "cursor") -> tuple[str, str]:
-    text = normalize_permission_tool_input(value, agent=agent)
+    direct = _split_mcp_double_underscore_id(value)
+    if direct is not None:
+        from cyt_client.tool_gate import CYT_MCP_SERVER_NAMES
+
+        if direct[0] not in CYT_MCP_SERVER_NAMES:
+            return direct
+        # Routed through the cyt-mcp gateway: the tool part is the ``<server>_<tool>`` name,
+        # or the gateway's own meta tool (``get-tool-definitions``) when it has no ``_``.
+        resolved = resolve_gateway_wrapped_tool(direct[0], direct[1], _known_mcp_server_keys(agent))
+        if resolved is not None:
+            return resolved
+        text = direct[1]
+    else:
+        text = normalize_permission_tool_input(value, agent=agent)
     if "/" in text:
         server, tool = text.split("/", 1)
         server = server.strip()
@@ -431,7 +555,7 @@ def parse_server_tool_arg(value: str, *, agent: str = "cursor") -> tuple[str, st
         if not server or not tool:
             raise ValueError(f"Expected SERVER/TOOL, got {value!r}")
         return server, tool
-    parts = split_catalog_tool_name(text)
+    parts = split_catalog_tool_name(text, _known_mcp_server_keys(agent))
     if parts is not None:
         return parts
     raise ValueError(

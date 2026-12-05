@@ -7,7 +7,7 @@ use crate::analyzer::Bm25AnalyzerConfig;
 
 /// Analyzer/tokenization and BM25 formula parameters.
 ///
-/// `k1` and `b` are persisted for fingerprinting and future Tantivy support; Tantivy 0.26
+/// `k1` and `b` are persisted for fingerprinting and future Tantivy support; Tantivy 0.27
 /// still uses its built-in defaults (`1.2` / `0.75`) at scoring time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bm25AnalyzerSettings {

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sys
 from pathlib import Path
 
 import pytest
@@ -18,7 +17,6 @@ from cyt.hook.cli_invocation import (
 from cyt.hook.install_scope import CytInstallScope
 from cyt.tools import cyt_mcp_setup
 from cyt_client.hook_executable import repo_root_from_uv_run_hook_command, resolve_hook_executable
-from cyt_client.hook_invocation import cyt_mcp_dev_wrapper_path
 from cyt_client.mcp_entry import (
     CYT_MCP_SERVER_KEY,
     CYT_MCP_USER_SERVER_KEY,
@@ -58,26 +56,18 @@ def test_build_dev_cyt_mcp_entry() -> None:
         dev_repo_root=repo_root,
         dev_script_rel=script_rel,
     )
-    if sys.platform == "win32":
-        assert entry["command"] == str(cyt_mcp_dev_wrapper_path("cursor"))
-        assert entry["args"] == [
-            "--agent",
-            "cursor",
-            "--workspace",
-            "${workspaceFolder}",
-        ]
-    else:
-        assert entry["command"] == resolve_hook_executable("uv")
-        assert entry["args"] == [
-            "run",
-            "--directory",
-            str(repo_root),
-            script_rel,
-            "--agent",
-            "cursor",
-            "--workspace",
-            "${workspaceFolder}",
-        ]
+    # uv runs directly on every OS (no cmd.exe wrapper on Windows).
+    assert entry["command"] == resolve_hook_executable("uv")
+    assert entry["args"] == [
+        "run",
+        "--directory",
+        str(repo_root),
+        script_rel,
+        "--agent",
+        "cursor",
+        "--workspace",
+        "${workspaceFolder}",
+    ]
     assert entry["env"] == {"CYT_WORKSPACE": "${workspaceFolder}"}
     assert entry["cwd"] == "${workspaceFolder}"
 
@@ -99,19 +89,15 @@ def test_build_dev_workspace_cyt_mcp_entry_uses_env_and_relative_config() -> Non
         "--workspace",
         "${workspaceFolder}",
     ]
-    if sys.platform != "win32":
-        assert entry["args"][1:3] == ["--directory", str(repo_root)]
+    assert entry["args"][1:3] == ["--directory", str(repo_root)]
 
 
 def test_cyt_mcp_mcp_server_entry_uses_dev_invocation() -> None:
     repo_root = Path("/tmp/clear-your-tools")
     invocation = HookCliInvocation(mode="dev", repo_root=repo_root)
     entry = cyt_mcp_mcp_server_entry("cursor", invocation=invocation)
-    if sys.platform == "win32":
-        assert entry["command"].replace("\\", "/").endswith("cyt/mcp-dev.cmd")
-    else:
-        assert entry["command"] == resolve_hook_executable("uv")
-        assert entry["args"][0:3] == ["run", "--directory", str(repo_root)]
+    assert entry["command"] == resolve_hook_executable("uv")
+    assert entry["args"][0:3] == ["run", "--directory", str(repo_root)]
     assert entry["args"][-4:] == [
         "--agent",
         "cursor",
@@ -186,11 +172,8 @@ def test_write_agent_cyt_mcp_entry_dev_mode(
     cyt_mcp_setup.write_agent_cyt_mcp_entry("cursor", invocation=invocation)
     payload = json.loads(mcp_path.read_text(encoding="utf-8"))
     entry = payload["mcpServers"][CYT_MCP_USER_SERVER_KEY]
-    if sys.platform == "win32":
-        assert entry["command"].replace("\\", "/").endswith("cyt/mcp-dev.cmd")
-    else:
-        assert entry["command"] == resolve_hook_executable("uv")
-        assert entry["args"][1:3] == ["--directory", str(repo_root)]
+    assert entry["command"] == resolve_hook_executable("uv")
+    assert entry["args"][1:3] == ["--directory", str(repo_root)]
     assert payload["mcpServers"]["other"]["command"] == "echo"
     assert CYT_MCP_SERVER_KEY not in payload["mcpServers"]
 
@@ -338,7 +321,12 @@ def test_setup_cyt_mcp_strips_backends_when_frontend_already_equivalent(
     monkeypatch.setattr(cyt_mcp_setup, "DEFAULT_MCP_CONFIG_PATH", aggregator_path)
     monkeypatch.setattr(cyt_mcp_setup, "DEFAULT_AGGREGATOR_PATH", aggregator_path)
 
-    cyt_mcp_setup.setup_cyt_mcp_for_agent("cursor", invocation=invocation, transport="stdio")
+    cyt_mcp_setup.setup_cyt_mcp_for_agent(
+        "cursor",
+        invocation=invocation,
+        transport="stdio",
+        configure_workspace=False,
+    )
 
     agent_payload = json.loads(source.read_text(encoding="utf-8"))
     assert set(agent_payload["mcpServers"]) == set(scenario["expected_agent_mcp_keys"])
@@ -439,14 +427,16 @@ def test_setup_cyt_mcp_strips_backends_from_agent_mcp_json(
     monkeypatch.setattr(cyt_mcp_setup, "DEFAULT_MCP_CONFIG_PATH", aggregator_path)
     monkeypatch.setattr(cyt_mcp_setup, "DEFAULT_AGGREGATOR_PATH", aggregator_path)
     invocation = HookCliInvocation(mode="dev", repo_root=repo_root)
-    cyt_mcp_setup.setup_cyt_mcp_for_agent("cursor", invocation=invocation, transport="stdio")
+    cyt_mcp_setup.setup_cyt_mcp_for_agent(
+        "cursor",
+        invocation=invocation,
+        transport="stdio",
+        configure_workspace=False,
+    )
     agent_payload = json.loads(source.read_text(encoding="utf-8"))
     assert set(agent_payload["mcpServers"]) == {CYT_MCP_USER_SERVER_KEY}
     user_command = agent_payload["mcpServers"][CYT_MCP_USER_SERVER_KEY]["command"]
-    if sys.platform == "win32":
-        assert str(user_command).replace("\\", "/").endswith("cyt/mcp-dev.cmd")
-    else:
-        assert user_command == resolve_hook_executable("uv")
+    assert user_command == resolve_hook_executable("uv")
     backend_payload = json.loads((target_dir / "cursor.json").read_text(encoding="utf-8"))
     assert "codebase-memory-mcp" in backend_payload["mcpServers"]
     assert CYT_MCP_SERVER_KEY not in backend_payload["mcpServers"]
