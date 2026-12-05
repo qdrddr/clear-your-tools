@@ -8,70 +8,74 @@ dir: "{{.TASKFILE_DIR}}"
 
 vars:
   PYTHON_VERSION: "3.13"
+  # rtk (optional output shortener) wraps commands only when it is installed.
+  RTK:
+    sh: command -v rtk >/dev/null 2>&1 && echo rtk || true
 
 env:
-  PATH: "{{.ROOT_DIR}}/.venv/bin:{{.PATH}}"
+  # Windows venvs use .venv/Scripts and a ';' PATH separator.
+  PATH: '{{if eq OS "windows"}}{{.ROOT_DIR}}/.venv/Scripts;{{else}}{{.ROOT_DIR}}/.venv/bin:{{end}}{{.PATH}}'
 
 tasks:
   sync:
     desc: Install/sync Python dependencies with uv
     cmds:
-      - rtk uv sync --all-extras --group dev --group test --locked
+      - "{{.RTK}} uv sync --all-extras --group dev --group test --locked"
 
   check:
     desc: Run ty type checker
     cmds:
-      - rtk uv run ty check src/ --project . --output-format=concise
+      - "{{.RTK}} uv run ty check src/ --project . --output-format=concise"
 
   ruff:
     desc: Lint with auto-fix
     cmds:
-      - rtk uv run ruff check --fix src/cyt src/tests sdk/python
+      - "{{.RTK}} uv run ruff check --fix src/cyt src/tests sdk/python"
 
   ruff-check:
     desc: Lint without auto-fix (CI mode)
     cmds:
-      - rtk uv run ruff check src/cyt src/tests
+      - "{{.RTK}} uv run ruff check src/cyt src/tests"
 
   format:
     desc: Format code
     cmds:
-      - rtk uv run ruff format src/cyt src/tests sdk/python
+      - "{{.RTK}} uv run ruff format src/cyt src/tests sdk/python"
 
   format-check:
     desc: Check formatting (CI mode)
     cmds:
-      - rtk uv run ruff format --check src/cyt src/tests sdk/python
+      - "{{.RTK}} uv run ruff format --check src/cyt src/tests sdk/python"
 
   mypy:
     desc: Run mypy static analysis
     cmds:
-      - rtk uv run mypy -p cyt
+      - "{{.RTK}} uv run mypy -p cyt"
 
   pytest:
     desc: Run all automated app pytest categories (mirrors CI/prek)
     cmds:
-      - rtk bash scripts/local/tests/pytest-app-ci.sh
+      - "{{.RTK}} bash scripts/local/tests/pytest-app-ci.sh"
 
   pytest-unit:
     desc: Run fast app unit + quality_metrics only
     cmds:
-      - rtk bash scripts/local/tests/pytest-unit.sh
+      - "{{.RTK}} bash scripts/local/tests/pytest-unit.sh"
 
   pytest-sdk-python:
     desc: Run sdk/python binding tests
     cmds:
-      - rtk bash scripts/local/tests/pytest-sdk-python.sh
+      - "{{.RTK}} bash scripts/local/tests/pytest-sdk-python.sh"
 
   test-gherkin:
     desc: Run unit Gherkin BDD scenarios (pytest-bdd)
     cmds:
-      - rtk uv run pytest src/tests/unit/gherkin -m gherkin
+      - "{{.RTK}} uv run pytest src/tests/unit/gherkin -m gherkin"
 
   test-gherkin-integration:
     desc: Run integration Gherkin scenarios (requires --run-integration)
     cmds:
-      - rtk uv run pytest src/tests/integration/gherkin -m "integration and gherkin" --run-integration
+      - '{{.RTK}} uv run pytest src/tests/integration/gherkin -m "integration and gherkin" --run-integration'
 
   test-cucumber:
     desc: Run Rust cucumber BDD (cyt-indexer bm25 cohesion)
@@ -87,32 +91,32 @@ tasks:
   ast-test:
     desc: Test ast-grep lint rules
     cmds:
-      - rtk ast-grep test --skip-snapshot-tests
+      - "{{.RTK}} ast-grep test --skip-snapshot-tests"
 
   ast-scan:
     desc: Pattern-based security/quality scan
     cmds:
-      - rtk ast-grep scan src/ sdk/
+      - "{{.RTK}} ast-grep scan src/ sdk/"
 
   right:
     desc: Run BasedPyright static analysis
     cmds:
-      - rtk basedpyright src sdk/python/src
+      - "{{.RTK}} basedpyright src sdk/python/src"
 
   build:
     desc: Build Python package wheel/sdist
     cmds:
-      - rtk uv build
+      - "{{.RTK}} uv build"
 
   verify-sdk:
     desc: Verify cyt-indexer-sdk native import
     cmds:
-      - rtk uv run python -c "from cyt_indexer._native import build_catalog_index; assert callable(build_catalog_index)"
+      - '{{.RTK}} uv run python -c "from cyt_indexer._native import build_catalog_index; assert callable(build_catalog_index)"'
 
   prek:
     desc: Run Python pre-commit hooks
     cmds:
-      - rtk uv run prek run ty-check mypy pytest-unit pytest-gherkin-unit pytest-quality-metrics pytest-coverage pytest-mutation pytest-sdk-python basedpyright ruff ruff-format --all-files
+      - "{{.RTK}} uv run prek run ty-check mypy pytest-unit pytest-gherkin-unit pytest-quality-metrics pytest-coverage pytest-mutation pytest-sdk-python basedpyright ruff ruff-format --all-files"
 
   simulate-registry:
     desc: Pre-publish wheel/npm smoke (manual prek hook)

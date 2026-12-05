@@ -1,9 +1,14 @@
 # Claude Code
 
+> **Windows / platform note:** the `hooks.json` here uses POSIX `VAR=value command` syntax, which
+> fails when the agent runs hooks through `cmd.exe` or PowerShell. Prefer `cyt hook claude`: it
+> writes platform-correct hook commands and wrapper scripts on Windows, macOS and Linux. The
+> `hooks/*.sh` wrappers need bash (Git Bash on Windows).
+
 Point Claude Code at the proxy:
 
 ```bash
-export ANTHROPIC_BASE_URL="http://localhost:8834/anthropic"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:8834/anthropic"
 export OPENROUTER_API_KEY="..."
 export ANTHROPIC_AUTH_TOKEN="${OPENROUTER_API_KEY}"
 claude --model haiku 'say hi' -p
@@ -15,7 +20,8 @@ The default upstream in `config.yaml` is OpenRouter's Anthropic-compatible endpo
 <details>
 <summary><strong>Should I use .env</strong></summary>
 
-We strongly recommend storing API keys via `cyt setup` (Keychain service **cyt**).
+We strongly recommend storing API keys via `cyt setup` (OS keyring service **cyt**: macOS Keychain,
+Windows Credential Manager or Linux Secret Service).
 Shell exports and `~/.config/cyt/.env` also work.
 
 ```shell
@@ -62,8 +68,9 @@ hooks are optional and `UserPromptSubmit` produces no injection when hooks remai
 
 Copy or merge [`hooks.json`](./hooks.json) into `~/.claude/settings.json`. For local development,
 point the hook at the absolute path to [`hooks/cyt-skills.sh`](./hooks/cyt-skills.sh) (uses the repo
-`.venv/bin/python`). Set `CYT_SKILLS_DEBUG=1` in the environment or pass `--debug` via a wrapper to
-log stdin to `.debug/hooks/` (project `cwd`) and `~/.config/cyt/debug/hooks/`.
+`.venv/bin/python`, or `.venv/Scripts/python.exe` on Windows). Set `CYT_SKILLS_DEBUG=1` in the
+environment or pass `--debug` via a wrapper to log stdin to `.debug/hooks/` (project `cwd`) and
+`~/.config/cyt/debug/hooks/`.
 
 Example `~/.claude/settings.json` hook entry:
 

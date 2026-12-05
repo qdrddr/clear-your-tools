@@ -1,5 +1,10 @@
 # Cursor
 
+> **Windows / platform note:** the `hooks.json` here uses POSIX `VAR=value command` syntax, which
+> fails when the agent runs hooks through `cmd.exe` or PowerShell. Prefer `cyt hook cursor`: it
+> writes platform-correct hook commands and wrapper scripts on Windows, macOS and Linux. The
+> `cursor-hooks-install.sh` merge script needs bash and jq (Git Bash on Windows).
+
 Cursor hooks use a different config layout than Claude Code or Codex:
 
 - Config: `~/.cursor/hooks.json` (or project `.cursor/hooks.json`)

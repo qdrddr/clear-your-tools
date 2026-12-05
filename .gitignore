@@ -92,6 +92,9 @@ docs/
 node_modules
 sdk/typescript/dist/
 sdk/typescript/*.node
+# napi build outputs must never be committed next to the crate (F19)
+sdk/rust/cyt-indexer/*.node
+sdk/rust/cyt-indexer/native.d.ts
 sdk/typescript/native.cjs
 sdk/typescript/native.d.ts
 sdk/typescript/artifacts/
@@ -190,3 +193,8 @@ graphify-out/
 .cursor\rules\cyt-injection.mdc
 .github/context-mode/
 .debug_
+# Ad-hoc debug artefacts (explicit, in case the *.log rule changes)
+debug-*.log
+hook-spawn-stderr.log
+prek-loop-output*.txt
+*.tmp.txt

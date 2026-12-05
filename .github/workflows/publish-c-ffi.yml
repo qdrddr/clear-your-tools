@@ -12,6 +12,8 @@
 #   2. Publish cyt-indexer-sdk to PyPI     (publish-pypi-sdk.yml)
 #
 # Manual runs: workflow_dispatch (requires version input; vX.Y.Z tag must already exist).
+# Untrusted values (tag name, dispatch input) reach run: scripts only through env.
+# ensure-go-module-tag keeps the persisted checkout token: it pushes the sdk/go tag.
 
 name: 1. Publish C FFI artifacts to GitHub Release
 
@@ -39,17 +41,20 @@ jobs:
       - name: Resolve version
         id: parse
         shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [[ "${{ github.event_name }}" == "push" ]]; then
-            TAG="${{ github.ref_name }}"
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            TAG="${REF_NAME}"
             if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::Tag must be vX.Y.Z (e.g. v0.1.2), got: ${TAG}"
               exit 1
             fi
             VERSION="${TAG#v}"
           else
-            VERSION="${{ github.event.inputs.version }}"
+            VERSION="${INPUT_VERSION}"
             if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               echo "::error::Version must be X.Y.Z (e.g. 0.1.2), got: ${VERSION}"
               exit 1
@@ -66,7 +71,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout release tag
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: refs/tags/v${{ needs.resolve-version.outputs.version }}
           fetch-depth: 1
@@ -119,15 +124,16 @@ jobs:
             target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout tag
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           ref: refs/tags/v${{ needs.resolve-version.outputs.version }}
 
       - name: Prepare Cargo workspace for CI
         run: bash scripts/ci/prepare-cargo-workspace.sh
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
 
@@ -142,7 +148,7 @@ jobs:
           EOF
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
@@ -175,7 +181,7 @@ jobs:
         run: bash scripts/ci/verify-mach-o-linkedit.sh "artifacts/cyt-indexer-ffi-${{ matrix.target }}/libcyt_indexer.dylib"
 
       - name: Upload triplet archive
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cyt-indexer-ffi-${{ matrix.target }}
           path: artifacts/cyt-indexer-ffi-${{ matrix.target }}.tar.gz
@@ -183,7 +189,7 @@ jobs:
 
       - name: Upload header (once)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cyt-indexer-header
           path: sdk/c/include/cyt_indexer.h
@@ -197,14 +203,14 @@ jobs:
       contents: write
     steps:
       - name: Download triplet archives
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: cyt-indexer-ffi-*
           merge-multiple: true
           path: release-assets
 
       - name: Download header
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cyt-indexer-header
           path: release-assets

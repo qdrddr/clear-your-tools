@@ -6,7 +6,9 @@
 if [[ -z "${CYT_LOCAL_DEV_LIB_SOURCED:-}" ]]; then
 	CYT_LOCAL_DEV_LIB_SOURCED=1
 
-	CYT_REPO_ROOT="${CYT_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)}"
+	# pwd -P: a logical pwd keeps an inherited Windows-style PWD (C:/...) under native launchers,
+	# and paths derived from the root are prepended to PATH, where the drive colon splits them.
+	CYT_REPO_ROOT="${CYT_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)}"
 	export CYT_REPO_ROOT
 
 	# shellcheck source=scripts/lib/chunk-worktree.sh

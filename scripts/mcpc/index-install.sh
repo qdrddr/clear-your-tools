@@ -8,9 +8,12 @@
 #
 # Does NOT index repos — run index-init.sh afterward.
 #
+# Installs third-party tools with your user privileges: preview with --dry-run first.
+# Versions and installer-script SHA-256 hashes are pinned in lib/index-install.sh.
+#
 # Usage:
-#   ./scripts/mcpc/index-install.sh
 #   ./scripts/mcpc/index-install.sh --dry-run
+#   ./scripts/mcpc/index-install.sh
 #   ./scripts/mcpc/index-install.sh --skip-mcpc
 #   ./scripts/mcpc/index-install.sh --with-dbhub
 

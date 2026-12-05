@@ -1,8 +1,8 @@
 # Simulate Cursor beforeSubmitPrompt via local cyt-client + hook daemon (Windows).
 #
-# Usage:
-#   powershell -File scripts/cursor/simulate-cursor-hook.ps1
-#   powershell -File scripts/cursor/simulate-cursor-hook.ps1 -SessionId "test-id" -Prompt "BM25 pipeline?"
+# Usage (-ExecutionPolicy Bypass: Windows client editions default to Restricted):
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\cursor\simulate-cursor-hook.ps1
+#   powershell -NoProfile -ExecutionPolicy Bypass -File scripts\cursor\simulate-cursor-hook.ps1 -SessionId "test-id" -Prompt "BM25 pipeline?"
 param(
     [string]$SessionId = "dbd9f486-d3c9-44aa-a35a-2571841113d9",
     [string]$Prompt = "Where is my primary BM25 pruning pipeline located in codebase?",
@@ -11,6 +11,12 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+# Windows PowerShell 5.1 pipes to native commands as ASCII by default (non-ASCII prompts become
+# '?'); use UTF-8 without BOM for the pipe into cyt-client and for console output.
+$Utf8NoBom = New-Object System.Text.UTF8Encoding $false
+$OutputEncoding = $Utf8NoBom
+try { [Console]::OutputEncoding = $Utf8NoBom } catch { Write-Verbose "console encoding unchanged" }
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 Set-Location $RepoRoot
@@ -41,7 +47,8 @@ $RulesFile = Join-Path $RepoRoot ".cursor\rules\cyt-injection.mdc"
 Write-Host "==> Session log: $SessionLog"
 New-Item -ItemType Directory -Force -Path $SessionDir | Out-Null
 if ($Fresh) {
-    '{"type":"meta","agent":"cursor"}' | Set-Content -Path $SessionLog -Encoding utf8
+    # Set-Content -Encoding utf8 writes a BOM on PowerShell 5.1, which hides the meta line.
+    [IO.File]::WriteAllText($SessionLog, '{"type":"meta","agent":"cursor"}' + "`n", $Utf8NoBom)
     Write-Host "    (cleared previous entries; kept meta line)"
 }
 
@@ -82,7 +89,7 @@ else {
     Write-Warning "Rules file not created at $RulesFile (BM25 may have produced empty injection)"
 }
 
-$aggregator = Join-Path $env:USERPROFILE ".config\cyt\mcp-aggregator.yaml"
+$aggregator = Join-Path $env:USERPROFILE ".config\cyt\mcp-config.yaml"
 $mcpJson = Join-Path $env:USERPROFILE ".cursor\mcp.json"
 if (Test-Path $aggregator) {
     Write-Host "OK mcp aggregator config: $aggregator"
@@ -92,11 +99,11 @@ else {
 }
 if (Test-Path $mcpJson) {
     $mcp = Get-Content $mcpJson -Raw | ConvertFrom-Json
-    if ($mcp.mcpServers.'cyt-mcp') {
-        Write-Host "OK cyt-mcp registered in $mcpJson"
+    if ($mcp.mcpServers.'cyt-mcp-usr' -or $mcp.mcpServers.'cyt-mcp') {
+        Write-Host "OK cyt-mcp-usr registered in $mcpJson"
     }
     else {
-        Write-Warning "cyt-mcp not found in $mcpJson"
+        Write-Warning "cyt-mcp-usr not found in $mcpJson"
     }
 }
 

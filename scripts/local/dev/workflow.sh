@@ -289,6 +289,10 @@ EOF
 		fi
 		cyt_step_done "${sim_label}"
 
+		# sdk-python maturin / uv can strip chunk registry pins from Cargo.lock; heal
+		# before cargo --locked steps in this long smoke flow (after prior prek hooks too).
+		chunk_ensure_workspace_cargo_lock "${CYT_REPO_ROOT}"
+
 		cyt_step "${sim_label}" 3 "${sim_total}" "build Rust indexer (cargo build/test + catalog smoke)"
 		cyt_build_rust
 		cyt_step_done "${sim_label}"

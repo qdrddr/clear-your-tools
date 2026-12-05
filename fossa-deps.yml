@@ -5,97 +5,94 @@
 referenced-dependencies:
   - type: pypi
     name: aiofile
-    version: "3.11.1"
+    version: "3.12.3"
   - type: pypi
     name: aiohappyeyeballs
-    version: "2.6.2"
+    version: "2.7.1"
   - type: pypi
     name: aiohttp
-    version: "3.14.3"
+    version: "3.14.5"
   - type: pypi
     name: aiosignal
     version: "1.4.0"
   - type: pypi
-    name: annotated-doc
-    version: "0.0.4"
-  - type: pypi
     name: annotated-types
-    version: "0.7.0"
+    version: "0.8.0"
   - type: pypi
     name: anyio
-    version: "4.13.0"
+    version: "4.16.0"
   - type: pypi
     name: attrs
     version: "26.1.0"
   - type: pypi
-    name: authlib
-    version: "1.7.2"
-  - type: pypi
     name: beartype
-    version: "0.22.9"
+    version: "0.23.1"
+  - type: pypi
+    name: boto3
+    version: "1.44.13"
+  - type: pypi
+    name: botocore
+    version: "1.44.13"
   - type: pypi
     name: cachetools
-    version: "7.1.7"
+    version: "8.0.3"
   - type: pypi
     name: caio
-    version: "0.9.25"
+    version: "0.12.10"
   - type: pypi
     name: certifi
-    version: "2026.5.20"
+    version: "2026.11.20"
   - type: pypi
     name: cffi
-    version: "2.0.0"
+    version: "2.1.1"
   - type: pypi
     name: charset-normalizer
-    version: "3.4.7"
+    version: "3.5.3"
   - type: pypi
     name: click
-    version: "8.3.3"
+    version: "8.5.1"
   - type: pypi
     name: colorama
     version: "0.4.6"
   - type: pypi
     name: cryptography
-    version: "50.0.0"
+    version: "50.0.2"
   - type: pypi
     name: cyclopts
-    version: "4.22.4"
-  - type: pypi
-    name: distro
-    version: "1.9.0"
+    version: "5.5.3"
   - type: pypi
     name: dnspython
-    version: "2.8.0"
+    version: "2.9.2"
   - type: pypi
     name: docstring-parser
     version: "0.18.0"
   - type: pypi
     name: email-validator
-    version: "2.3.0"
+    version: "2.4.0"
   - type: pypi
     name: exceptiongroup
-    version: "1.3.1"
+    version: "1.3.2"
   - type: pypi
     name: fastmcp
-    version: "3.4.5"
+    version: "4.2.6"
   - type: pypi
     name: fastmcp-slim
-    version: "3.4.5"
+    version: "4.2.6"
   - type: pypi
     name: fastuuid
     version: "0.14.0"
   - type: pypi
     name: filelock
-    version: "3.29.0"
+    version: "4.3.2"
   - type: pypi
     name: frozenlist
     version: "1.8.0"
   - type: pypi
     name: fsspec
-    version: "2026.4.0"
+    version: "2026.9.0"
   - type: pypi
     name: griffelib
-    version: "2.1.0"
+    version: "2.4.1"
   - type: pypi
     name: h11
     version: "0.16.0"
@@ -104,7 +101,7 @@ referenced-dependencies:
     version: "4.4.1"
   - type: pypi
     name: hf-xet
-    version: "1.5.0"
+    version: "1.8.0"
   - type: pypi
     name: hpack
     version: "4.2.0"
@@ -112,14 +109,20 @@ referenced-dependencies:
     name: httpcore
     version: "1.0.9"
   - type: pypi
-    name: httpx
-    version: "0.28.1"
+    name: httpcore2
+    version: "2.16.2"
   - type: pypi
-    name: httpx-sse
-    version: "0.4.3"
+    name: httpx
+    version: "0.29.0"
+  - type: pypi
+    name: httpx2
+    version: "2.16.2"
+  - type: pypi
+    name: httpx2-jsfetch
+    version: "1.0"
   - type: pypi
     name: huggingface-hub
-    version: "1.16.1"
+    version: "2.5.0"
   - type: pypi
     name: hypercorn
     version: "0.18.0"
@@ -128,10 +131,10 @@ referenced-dependencies:
     version: "6.1.0"
   - type: pypi
     name: idna
-    version: "3.18"
+    version: "3.20"
   - type: pypi
     name: importlib-metadata
-    version: "8.5.0"
+    version: "8.9.0"
   - type: pypi
     name: jaraco-classes
     version: "3.4.0"
@@ -140,7 +143,7 @@ referenced-dependencies:
     version: "6.1.2"
   - type: pypi
     name: jaraco-functools
-    version: "4.5.0"
+    version: "4.6.0"
   - type: pypi
     name: jeepney
     version: "0.9.0"
@@ -149,16 +152,19 @@ referenced-dependencies:
     version: "3.1.6"
   - type: pypi
     name: jiter
-    version: "0.15.0"
+    version: "0.19.0"
+  - type: pypi
+    name: jmespath
+    version: "1.1.0"
   - type: pypi
     name: joserfc
-    version: "1.7.4"
+    version: "1.8.0"
   - type: pypi
     name: jsonref
     version: "1.1.0"
   - type: pypi
     name: jsonschema
-    version: "4.23.0"
+    version: "4.26.0"
   - type: pypi
     name: jsonschema-path
     version: "0.5.0"
@@ -167,82 +173,88 @@ referenced-dependencies:
     version: "2025.9.1"
   - type: pypi
     name: keyring
-    version: "25.6.0"
+    version: "25.7.0"
   - type: pypi
     name: litellm
-    version: "1.94.0"
+    version: "1.111.0"
   - type: pypi
     name: markdown-it-py
-    version: "4.2.0"
+    version: "4.3.0"
   - type: pypi
     name: markupsafe
-    version: "3.0.3"
+    version: "3.0.4"
   - type: pypi
     name: mcp
-    version: "1.29.0"
+    version: "2.3.0"
+  - type: pypi
+    name: mcp-types
+    version: "2.3.0"
   - type: pypi
     name: mdurl
     version: "0.1.2"
   - type: pypi
     name: more-itertools
-    version: "11.1.0"
+    version: "11.2.1"
   - type: pypi
     name: multidict
-    version: "6.7.1"
+    version: "7.2.1"
   - type: pypi
     name: openai
-    version: "2.24.0"
+    version: "3.60.0"
   - type: pypi
     name: openapi-pydantic
-    version: "0.5.1"
+    version: "0.6.0"
   - type: pypi
     name: opentelemetry-api
-    version: "1.44.0"
+    version: "1.45.2"
   - type: pypi
     name: packaging
-    version: "26.2"
+    version: "26.4"
   - type: pypi
     name: pathable
     version: "0.6.0"
   - type: pypi
     name: platformdirs
-    version: "4.11.0"
+    version: "4.14.9"
   - type: pypi
     name: priority
     version: "2.0.0"
   - type: pypi
     name: propcache
-    version: "0.5.2"
+    version: "0.5.4"
   - type: pypi
     name: py-key-value-aio
-    version: "0.4.5"
+    version: "0.5.0"
   - type: pypi
     name: pycparser
-    version: "3.0"
+    version: "3.12"
   - type: pypi
     name: pydantic
-    version: "2.12.5"
+    version: "2.14.4"
   - type: pypi
     name: pydantic-core
-    version: "2.41.5"
+    version: "2.50.5"
   - type: pypi
     name: pydantic-settings
-    version: "2.14.2"
+    version: "2.16.3"
   - type: pypi
     name: pygments
-    version: "2.20.0"
+    version: "2.21.0"
   - type: pypi
     name: pyjwt
-    version: "2.13.0"
+    version: "2.15.1"
   - type: pypi
     name: pyperclip
     version: "1.11.0"
   - type: pypi
+    name: python-dateutil
+    version: "2.9.0.post0"
+  - type: pypi
     name: python-dotenv
-    version: "1.2.2"
+    version: "1.2.4"
   - type: pypi
     name: python-multipart
-    version: "0.0.32"
+    version: "0.0.34"
   - type: pypi
     name: pywin32
     version: "312"
@@ -251,136 +263,157 @@ referenced-dependencies:
     version: "0.2.3"
   - type: pypi
     name: pyyaml
-    version: "6.0.3"
+    version: "6.0.4"
   - type: pypi
     name: referencing
     version: "0.37.0"
   - type: pypi
     name: regex
-    version: "2026.5.9"
+    version: "2026.11.25"
   - type: pypi
     name: requests
     version: "2.34.2"
   - type: pypi
     name: rich
-    version: "14.3.4"
+    version: "15.0.0"
   - type: pypi
     name: rich-rst
-    version: "2.1.0"
+    version: "2.2.0"
   - type: pypi
     name: rpds-py
-    version: "0.30.0"
+    version: "2026.9.1"
+  - type: pypi
+    name: s3transfer
+    version: "0.19.3"
   - type: pypi
     name: secretstorage
     version: "3.5.0"
   - type: pypi
-    name: shellingham
-    version: "1.5.4"
+    name: six
+    version: "1.17.0"
   - type: pypi
     name: sniffio
     version: "1.3.1"
   - type: pypi
     name: sse-starlette
-    version: "3.4.6"
+    version: "3.7.1"
   - type: pypi
     name: starlette
-    version: "1.3.1"
+    version: "1.10.0"
   - type: pypi
     name: tiktoken
-    version: "0.12.0"
+    version: "0.14.0"
   - type: pypi
     name: tokenizers
-    version: "0.22.2"
+    version: "0.23.3"
   - type: pypi
     name: tqdm
-    version: "4.67.3"
+    version: "4.70.1"
   - type: pypi
-    name: typer
-    version: "0.26.2"
+    name: truststore
+    version: "0.10.5"
   - type: pypi
     name: typing-extensions
-    version: "4.15.0"
+    version: "4.16.0"
   - type: pypi
     name: typing-inspection
-    version: "0.4.2"
+    version: "0.4.5"
   - type: pypi
     name: uncalled-for
-    version: "0.3.2"
+    version: "0.6.2"
   - type: pypi
     name: urllib3
-    version: "2.7.0"
+    version: "2.8.0"
   - type: pypi
     name: uuid7
     version: "0.1.0"
   - type: pypi
     name: uvicorn
-    version: "0.48.0"
+    version: "0.54.0"
   - type: pypi
     name: watchfiles
-    version: "1.2.0"
+    version: "1.3.0"
   - type: pypi
     name: websockets
-    version: "17.0.1"
+    version: "17.4"
   - type: pypi
     name: wsproto
     version: "1.3.2"
   - type: pypi
     name: yarl
-    version: "1.24.2"
+    version: "1.25.1"
   - type: pypi
     name: zipp
-    version: "4.1.0"
+    version: "4.1.2"
   - type: cargo
     name: convert_case
-    version: "0.11.0"
+    version: "0.12.0"
   - type: cargo
     name: ctor
-    version: "1.0.12"
+    version: "1.0.14"
+  - type: cargo
+    name: futures
+    version: "0.3.34"
+  - type: cargo
+    name: futures-channel
+    version: "0.3.34"
+  - type: cargo
+    name: futures-executor
+    version: "0.3.34"
+  - type: cargo
+    name: futures-io
+    version: "0.3.34"
+  - type: cargo
+    name: futures-sink
+    version: "0.3.34"
   - type: cargo
     name: libloading
-    version: "0.9.0"
+    version: "0.9.1"
+  - type: cargo
+    name: link-section
+    version: "0.19.4"
   - type: cargo
     name: napi
-    version: "3.12.0"
+    version: "3.16.3"
   - type: cargo
     name: napi-derive
-    version: "3.6.2"
+    version: "3.7.2"
   - type: cargo
     name: napi-derive-backend
-    version: "6.1.1"
+    version: "8.0.0"
   - type: cargo
     name: napi-sys
-    version: "3.3.0"
+    version: "3.4.1"
   - type: cargo
     name: nohash-hasher
     version: "0.2.0"
   - type: cargo
     name: portable-atomic
-    version: "1.14.0"
+    version: "1.15.0"
   - type: cargo
     name: pyo3
-    version: "0.29.2"
+    version: "0.30.1"
   - type: cargo
     name: pyo3-build-config
-    version: "0.29.2"
+    version: "0.30.1"
   - type: cargo
     name: pyo3-ffi
-    version: "0.29.2"
+    version: "0.30.1"
   - type: cargo
     name: pyo3-macros
-    version: "0.29.2"
+    version: "0.30.1"
   - type: cargo
     name: pyo3-macros-backend
-    version: "0.29.2"
+    version: "0.30.1"
   - type: cargo
     name: pythonize
-    version: "0.29.0"
+    version: "0.30.0"
   - type: cargo
     name: semver
     version: "1.0.28"
   - type: cargo
     name: target-lexicon
-    version: "0.13.5"
+    version: "0.13.6"
   - type: cargo
     name: unicode-segmentation
     version: "1.13.3"

@@ -13,3 +13,11 @@ Provices = "Provices"
 # Porter-stem example in context-mode_ctx_search MCP tool description (catalog fixtures)
 cach = "cach"
 implementors = "implementors"
+
+[default]
+# Localized (German) Windows netstat output used as a parser fixture in
+# src/tests/unit/test_xplat_process.py; these lines are real OS output, not English typos.
+extend-ignore-re = [
+  "Aktive Verbindungen",
+  "Lokale Adresse",
+]

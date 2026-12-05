@@ -307,7 +307,9 @@ cyt launch --upstream https://openrouter.ai/api -- claude --model haiku
 ```
 
 `cyt launch` shares the same upstream and credential bootstrap as `cyt proxy`, starts the proxy
-if needed, prints a manual recipe to stderr (suppress with `--quiet`), then execs the agent.
+if needed, prints a manual recipe to stderr (suppress with `--quiet`), then execs the agent. On
+Windows the recipe uses PowerShell syntax (`$env:NAME = "..."`, `curl.exe`, backtick line
+continuations).
 
 For Codex, `cyt launch --configure -- codex` writes the managed provider block to
 `~/.codex/config.toml`; `cyt launch --restore -- codex` removes it.
@@ -332,6 +334,9 @@ cyt hook all
 ### Cursor
 
 Cursor has no reverse proxy — use hooks with MCPC instead. See [CURSOR-HOOK.md](CURSOR-HOOK.md).
+Remote MCP servers that need OAuth sign-in work behind cyt-mcp (`cyt-mcp auth login <server>`); with
+the legacy mcpc source run `mcpc login <server-url>` and then `mcpc @<session> restart`. See
+[Remote MCP servers that need sign-in](CONFIG.md#remote-mcp-servers-that-need-sign-in).
 
 ### Tool hallucination prevention (verify-only)
 
@@ -353,7 +358,9 @@ cyt setup
 cyt stats --add
 ```
 
-Stats are stored in `~/.config/cyt/stats.db` by default.
+Stats are stored in `~/.config/cyt/stats.db` by default. Arguments of successful MCP tool calls
+are kept locally in `~/.config/cyt/tool_examples.db` and reused as examples in later prompts; see
+[Tool call examples](CONFIG.md#tool-call-examples-toolsexamples) to turn this off.
 
 <details>
 <summary><strong>Run the proxy (optional)</strong></summary>
@@ -397,9 +404,18 @@ codex \
 
 ```bash
 PORT=8834
-export ANTHROPIC_BASE_URL="http://localhost:${PORT}/anthropic"
+export ANTHROPIC_BASE_URL="http://127.0.0.1:${PORT}/anthropic"
 claude
 ```
+
+PowerShell:
+
+```powershell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8834/anthropic"
+claude
+```
+
+The proxy listens on IPv4 `127.0.0.1` only; use that address rather than `localhost`.
 
 </details>
 
@@ -515,13 +531,6 @@ Used to match outgoing requests to the right model config.
 <details>
 <summary><strong>Claude Code reports ZlibError when using the proxy</strong></summary>
 
-Install missing zlib:
-
-```bash
-npm install -g zlib
-brew install zlib
-```
-
 This usually means the proxy returned a **`Content-Encoding: gzip`** (or `deflate`) header with a body
 that was **already decompressed**. Claude Code’s `fetch` then tries to inflate plain JSON/SSE and fails.
 It is **not** a missing zlib install on your machine or in CYT.
@@ -536,8 +545,12 @@ curl --raw -sS -D - -o /tmp/cyt-msg.body \
 head -c 4 /tmp/cyt-msg.body | xxd   # should show 1f8b when header says gzip
 ```
 
+On Windows run the check in Git Bash (it ships `curl`, `head` and `xxd`), or in PowerShell 7+ use
+`curl.exe --raw -sS -D - -o "$env:TEMP\cyt-msg.body" ...` and
+`Format-Hex -Path "$env:TEMP\cyt-msg.body" -Count 4`.
+
 **Also check:** `ANTHROPIC_BASE_URL` must use **`http://`** for the default plain-HTTP server,
-e.g. `http://localhost:8834/anthropic`. Using **`https://`** against `cyt proxy` (without TLS/`http2.serve`)
+e.g. `http://127.0.0.1:8834/anthropic`. Using **`https://`** against `cyt proxy` (without TLS/`http2.serve`)
 causes uvicorn’s `Invalid HTTP request received` and broken API calls.
 
 </details>
@@ -548,24 +561,38 @@ causes uvicorn’s `Invalid HTTP request received` and broken API calls.
 `cyt proxy` listens for **HTTP/1.1** on the configured port (default **8834**).
 This warning almost always means a client connected with the wrong protocol:
 
-- **`https://localhost:8834`** while the proxy is plain HTTP → TLS handshake bytes, not HTTP
+- **`https://127.0.0.1:8834`** while the proxy is plain HTTP → TLS handshake bytes, not HTTP
 - HTTP/2 prior knowledge to uvicorn (use `http2.serve` + TLS certs only if you intend HTTPS)
 
-Use `http://localhost:8834/anthropic` unless you have enabled Hypercorn TLS in config.
+Use `http://127.0.0.1:8834/anthropic` unless you have enabled Hypercorn TLS in config.
 
 </details>
 
 <details>
 <summary><strong>Should I use .env</strong></summary>
 
-We strongly recommend storing API keys via `cyt setup` (uses the macOS Keychain **cyt** service through the Python keyring backend). Shell exports and `~/.config/cyt/.env` also work.
+We strongly recommend storing API keys via `cyt setup`. It uses the Python keyring backend with the
+service name **cyt**: macOS Keychain, Windows Credential Manager, or the Secret Service (GNOME
+Keyring / KWallet) on Linux. Shell exports and `~/.config/cyt/.env` also work.
 
 ```bash
-cyt setup   # interactive; stores keys in Keychain service "cyt"
+cyt setup   # interactive; stores keys in the OS keyring, service "cyt"
 
-# Optional: inspect or seed Keychain manually (service must be "cyt", not a custom name)
-security find-generic-password -s "cyt" -a "__credentials__" -w
+# Optional: inspect manually (service must be "cyt", not a custom name)
+security find-generic-password -s "cyt" -a "__credentials__" -w   # macOS
+secret-tool lookup service cyt username __credentials__            # Linux (libsecret-tools)
+cmdkey /list | findstr cyt                                         # Windows (names only)
 ```
+
+Keys normally share one entry (account `__credentials__`). Windows Credential Manager caps an entry at
+about 1280 characters, so there (or whenever that entry cannot be saved) a key goes to its own entry,
+account = variable name. If nothing can be saved, cyt prints a warning and uses the key for the
+current run only. See [CONFIG.md](CONFIG.md#1-install-proxy) for details.
+
+A `./.env` in the current directory is **not** loaded unless `CYT_LOAD_CWD_ENV=1` is set, and a
+`./config.yaml` there is not read unless `CYT_LOAD_CWD_CONFIG=1` is set (or you pass `--config`): the
+directory may belong to an untrusted project. All behaviour switches are listed under
+[Environment variables](CONFIG.md#environment-variables).
 
 </details>
 

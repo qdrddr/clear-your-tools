@@ -29,7 +29,9 @@ which downloads `cyt-indexer-ffi-<triplet>.tar.gz` from GitHub Releases
 4. `run.sh` links the static archive via `cyt-native-ensure --print-env` and runs a tiny API call
 
 Release `.dylib` / `.so` files embed CI rpaths; `cyt-native-ensure -static-only` installs only `libcyt_indexer.a`
-(or `.lib` on Windows) to avoid runtime load failures on macOS.
+to avoid runtime load failures on macOS and Linux. Windows has no static archive: `ensure-ffi.sh`
+installs `cyt_indexer.dll` plus its MinGW import library `libcyt_indexer.a`, and the DLL must sit next to
+the program or on `PATH` when it runs.
 
 ## Manual steps
 

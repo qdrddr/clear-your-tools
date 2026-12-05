@@ -9,33 +9,39 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Least privilege: jobs only read the repo. Checkouts also drop the persisted token.
+permissions:
+  contents: read
+
 jobs:
   verify-pins:
     name: Verify dependency pins
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare Cargo workspace for CI
         run: bash scripts/ci/prepare-cargo-workspace.sh
 
       - name: Install uv
-        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
 
       - name: Install Go
-        uses: actions/setup-go@v6
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.25"
           cache: false
@@ -51,19 +57,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare Cargo workspace for CI
         run: bash scripts/ci/prepare-cargo-workspace.sh
 
       - name: Install uv
-        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install dependencies
         run: uv sync --all-extras --group dev --group test --locked
@@ -128,28 +136,160 @@ jobs:
       - name: Build package
         run: uv build
 
+  test-cross-platform:
+    # The full lint/type/test/cargo pipeline runs on Linux x64 in `test` above. This job runs
+    # the Python unit, gherkin-unit and sdk/python suites on the other supported platforms so
+    # platform branches (Windows paths, msvcrt locks, PowerShell wrappers, keyring, cp1252
+    # console) are exercised. PYTHONUTF8 is deliberately NOT set so encoding bugs surface.
+    name: Test (Python 3.13, ${{ matrix.label }})
+    runs-on: ${{ matrix.runner }}
+    # Legs marked experimental are KNOWN NOT GREEN yet; their failures are reported in the
+    # run summary but do not block merges. Remove `experimental` once a leg passes.
+    continue-on-error: ${{ matrix.experimental }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            label: Linux arm64
+            experimental: false
+          - runner: macos-latest
+            label: macOS arm64
+            experimental: false
+          # Known failing on Windows: parts of src/tests/unit still assume POSIX paths and
+          # HOME-only home resolution, and some tests are not isolated from the real
+          # user profile. Kept visible (not skipped) until the suite is green on Windows.
+          - runner: windows-latest
+            label: Windows x64
+            experimental: true
+          # Known failing on Windows ARM64: cryptography (dev/test groups) has no win_arm64
+          # wheel and must build from source; see sdk-c-go.yml for the reduced-group setup.
+          - runner: windows-11-arm
+            label: Windows arm64
+            experimental: true
+          # Intel macOS is not listed: the cryptography dev override has no
+          # macosx x86_64 wheel. sdk-c-go.yml still cross-builds the x86_64-apple-darwin SDK.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Cargo workspace for CI
+        run: bash scripts/ci/prepare-cargo-workspace.sh
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install dependencies
+        run: uv sync --all-extras --group dev --group test --locked
+
+      - name: Verify cyt-indexer-sdk import
+        run: uv run python -c "from cyt_indexer._native import build_catalog_index; assert callable(build_catalog_index)"
+
+      - name: Pytest (unit)
+        run: bash scripts/local/tests/pytest-category.sh unit
+
+      - name: Pytest (gherkin unit)
+        if: ${{ !cancelled() }}
+        run: bash scripts/local/tests/pytest-category.sh gherkin-unit
+
+      - name: Pytest (sdk/python unit)
+        if: ${{ !cancelled() }}
+        run: bash scripts/local/tests/pytest-sdk-python.sh
+
+  security:
+    # Mirrors the supply-chain / secret-scanning gates from .pre-commit-config.yaml so a
+    # contributor who skips prek (or a fork PR) still hits them.
+    name: Security scans
+    runs-on: ubuntu-latest
+    env:
+      CARGO_DENY_VERSION: "0.20.2"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare Cargo workspace for CI
+        run: bash scripts/ci/prepare-cargo-workspace.sh
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Install Go (prek golang hooks)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: cargo deny
+        run: |
+          cargo install cargo-deny --locked --version "${CARGO_DENY_VERSION}"
+          # prepare-cargo-workspace.sh already stripped [patch.crates-io], so the root
+          # workspace resolves from Cargo.lock exactly like the local nopatch workspace.
+          cargo deny --all-features check
+
+      - name: Secret scan and workflow lint (prek hooks)
+        # Same hook revisions as .pre-commit-config.yaml; prek version matches pyproject.
+        # The gitleaks prek hook only scans *staged* changes (git --pre-commit --staged), which is
+        # empty in CI, so gitleaks runs as its own step below.
+        run: uvx --from prek==0.5.12 prek run --all-files detect-secrets actionlint check-github-workflows
+
+      - name: gitleaks (tracked tree)
+        env:
+          # Same version as the gitleaks rev in .pre-commit-config.yaml.
+          GITLEAKS_VERSION: "v8.30.0"
+        run: |
+          go install "github.com/zricethezav/gitleaks/v8@${GITLEAKS_VERSION}"
+          # Scan an export of the committed tree (no .git, no build outputs) with the repo config.
+          # Scan from inside it so the config's ^-anchored allowlist paths match relative paths.
+          gitleaks="$(go env GOPATH)/bin/gitleaks"
+          tree="${RUNNER_TEMP}/gitleaks-tree"
+          mkdir -p "${tree}"
+          git archive HEAD | tar -x -C "${tree}"
+          cd "${tree}"
+          "${gitleaks}" dir --redact --no-banner -c .gitleaks.toml .
+
   test-typescript-sdk:
     name: Test (TypeScript SDK)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Prepare Cargo workspace for CI
         run: bash scripts/ci/prepare-cargo-workspace.sh
 
       - name: Install Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
       - name: Install uv (parity reference)
-        uses: astral-sh/setup-uv@d31148d669074a8d0a63714ba94f3201e7020bc3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
           enable-cache: true

@@ -43,9 +43,9 @@ just sees less noise.
 Claude Code and Codex allow HTTP request interception via a reverse proxy. **Cursor does not**
 (unless you BYOK). So CYT uses **hooks** instead.
 
-Here's the problem: Cursor's `beforeSubmitProm` hook currently cannot mutate the tool list or add
+Here's the problem: Cursor's `beforeSubmitPrompt` hook currently cannot mutate the tool list or add
 direct context. Until it supports `additional_content`, we work around it by moving all content into
-the `.cursor/rule/cyt-indexer.mdc` file that Cursor always reads.
+the `.cursor/rules/cyt-injection.mdc` file that Cursor always reads.
 
 Here's the catch with hooks: It does not allow manipulate tools in the agent; so we have to move them
 out of Cursor and into an MCP aggregator.
@@ -69,8 +69,8 @@ The wizard migrates backend MCP servers into two layers:
 | User-global | `~/.config/cyt/mcp/<agent>.json` | `cyt-mcp-usr` | `~/.cursor/mcp.json` |
 | Project | `.agents/cyt/config/mcp/<agent>.json` | `cyt-mcp-ws` | `.cursor/mcp.json` |
 
-User-global backends live in `~/.config/cyt/mcp-config.yaml`; project backends in
-`.agents/cyt/config/mcp-config.yaml`. Both frontends use stdio by default (`command: cyt-mcp` with
+The cyt-mcp settings for each layer live in `~/.config/cyt/mcp-config.yaml` (user-global) and
+`.agents/cyt/config/mcp-config.yaml` (project). Both frontends use stdio by default (`command: cyt-mcp` with
 `CYT_WORKSPACE=${workspaceFolder}`). If the same backend name exists in both layers, the user-global
 copy wins and the workspace frontend omits it.
 
@@ -80,7 +80,7 @@ CYT injects full tool schemas via hooks while the agent sees minimal MCP stubs f
 Cursor's separate MCP approval UI. Add **`cyt-mcp-usr`** and **`cyt-mcp-ws`** (or individual stub
 tool names) under **Settings → Tools & MCP → allowlist** to avoid per-call approval prompts.
 
-**Legacy MCPC path** (optional): install `@apify/mcpc` and set `pruning.tools.hook.tools_from: [mcpc]`.
+**Legacy MCPC path** (optional): install `@apify/mcpc` and set `tools.hook.tools_from: [mcpc]`.
 
 ```bash
 uv tool install 'clear-your-tools[all]'
@@ -88,7 +88,12 @@ npm install -g @apify/mcpc
 cyt hook cursor
 ```
 
-CYT will now create and update `.cursor/rules/cyt-indexer.mdc` automatically as you submit prompts,
+mcpc signs in to OAuth servers itself. For a session that needs sign-in (or whose token expired), run
+`mcpc login <server-url>` and then `mcpc @<session> restart`. CYT does not restart such sessions on
+its own; it logs this hint once, and restarts other non-live sessions with a backoff from 5 s up to
+300 s.
+
+CYT will now create and update `.cursor/rules/cyt-injection.mdc` automatically as you submit prompts,
 injecting only the tool schemas and skill chunks relevant to your current intent.
 
 <p align="center">
@@ -120,14 +125,14 @@ cyt hook cursor
 
 One `cyt hook cursor` run from a repo configures **two** cyt-mcp servers in Cursor:
 
-| Layer | Agent MCP file | Server defs | CYT config | Aggregator |
+| Layer | Agent MCP file | Server defs | CYT config | MCP config |
 | --- | --- | --- | --- | --- |
-| **Global User** | `~/.cursor/mcp.json` (`cyt-mcp`) | `~/.config/cyt/mcp/cursor.json` | `~/.config/cyt/config.yaml` | `~/.config/cyt/mcp-aggregator.yaml` |
-| **Workspace-scoped** | `.cursor/mcp.json` (`cyt-mcp-workspace`) | `.cursor/cyt/mcp/cursor.json` | `.cursor/cyt/config/config.yaml` | `.cursor/cyt/config/mcp-aggregator.yaml` |
+| **Global User** | `~/.cursor/mcp.json` (`cyt-mcp-usr`) | `~/.config/cyt/mcp/cursor.json` | `~/.config/cyt/config.yaml` | `~/.config/cyt/mcp-config.yaml` |
+| **Workspace-scoped** | `.cursor/mcp.json` (`cyt-mcp-ws`) | `.agents/cyt/config/mcp/cursor.json` | `.agents/cyt/config/config.yaml` | `.agents/cyt/config/mcp-config.yaml` |
 
 Hooks stay **global only** (`~/.cursor/hooks.json`). Workspace behavior uses hook payload `workspace_roots`:
 
-- The hook daemon deep-merges `~/.config/cyt/config.yaml` with `.cursor/cyt/config/config.yaml` per request.
+- The hook daemon deep-merges `~/.config/cyt/config.yaml` with `.agents/cyt/config/config.yaml` per request.
 - Each live cyt-mcp instance (global + workspace, stdio or HTTP) **pushes** its tool catalog to
   the hook daemon via `POST /hook/catalog/register`. The daemon merges global + workspace
   registrations per hook request.
@@ -138,7 +143,12 @@ Remove workspace artifacts only:
 cyt hook cursor --uninstall-workspace
 ```
 
-Committing `.cursor/cyt/` is optional (the wizard does not edit `.gitignore`).
+Committing `.agents/cyt/` is optional (the wizard does not edit `.gitignore`).
+
+A workspace `config.yaml` cannot set models, URLs, executables or credential variables, and can only
+narrow `tools.sequence` / `tools.hook.tools_from`; workspace MCP server definitions can be gated
+behind `cyt-mcp trust` with `CYT_MCP_WORKSPACE_TRUST=1`. See
+[Workspace config and trust](CONFIG.md#workspace-config-and-trust).
 
 ## MCP & skills permissions
 
@@ -147,12 +157,12 @@ Disable MCP servers/tools or skills without editing MCP JSON or moving `SKILL.md
 | Layer | Config path |
 | --- | --- |
 | **Global** | `~/.config/cyt/config.yaml` |
-| **Workspace** | `.cursor/cyt/config/config.yaml` |
+| **Workspace** | `.agents/cyt/config/config.yaml` |
 
 Example global policy:
 
 ```yaml
-mcp:
+tools:
   permissions:
     deny:
       - jcodemunch
@@ -163,10 +173,13 @@ skills:
       - noisy-skill
 agents:
   cursor:
-    mcp:
+    tools:
       permissions:
         deny: [gitnexus]
 ```
+
+Older configs that still use `mcp.permissions` keep working; `cyt config migrate` rewrites them
+to `tools.permissions` (see [CONFIG.md](CONFIG.md)).
 
 Effective deny lists are the **union** of global, `agents.<agent>`, and workspace layers (not deep-merged arrays).
 
@@ -188,6 +201,60 @@ The legacy `enabled` key in `cyt/mcp/<agent>.json` is kept in sync for compatibi
 Wizard migration copies `enabled: false` entries into config deny automatically.
 
 The same commands work via `cyt-mcp permissions ...`.
+
+### Remote servers that need sign-in (OAuth)
+
+Remote MCP servers (`url` entries, streamable HTTP or SSE) that use OAuth work behind cyt-mcp on
+Windows, macOS and Linux. Once a server is moved behind cyt-mcp, the agent's own sign-in no
+longer applies, so cyt-mcp signs in itself:
+
+- A remote server with no static credential (`headers.Authorization`, a bearer `auth` string) is
+  treated as possibly needing OAuth. Nothing happens unless the server answers `401`.
+- When a server asks for sign-in, cyt-mcp opens your browser once and keeps serving the other
+  servers meanwhile. After you approve, the server's tools appear without restarting the agent.
+- Tokens are shared by every cyt-mcp process and survive restarts. They are stored encrypted in
+  `~/.config/cyt/mcp/oauth/`; the encryption key is kept in the OS keyring (a `0600` key file is
+  used when no keyring is available).
+
+```bash
+cyt-mcp auth status --agent cursor        # which remote servers are signed in
+cyt-mcp auth login <server> --agent cursor # sign in now (prints the URL; use over SSH/headless)
+cyt-mcp auth logout <server> --agent cursor
+```
+
+Servers defined in a project's workspace config never open a browser on their own; run
+`cyt-mcp auth login <server>` for those.
+
+Per-server options, in `cyt/mcp/<agent>.json`:
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "url": "https://mcp.example.com/mcp",
+      "cyt_oauth": { "client_id": "...", "client_secret": "...", "scopes": ["read"], "callback_port": 33418 }
+    },
+    "no-oauth": { "url": "https://internal.example.com/mcp", "cyt_oauth": false }
+  }
+}
+```
+
+Agent-specific fields are understood as written by each agent: Claude Code `"type": "sse"` and
+`"oauth": {"clientId", "callbackPort"}`, Cursor `"auth": {"CLIENT_ID", "CLIENT_SECRET", "scopes"}`,
+Codex `bearer_token_env_var`, `http_headers` and `env_http_headers`.
+
+| Environment variable | Effect |
+| --- | --- |
+| `CYT_MCP_OAUTH=0` | Turn off OAuth handling in cyt-mcp entirely |
+| `CYT_MCP_OAUTH_AUTO_LOGIN=0` | Never open a browser automatically; use `cyt-mcp auth login` |
+| `CYT_MCP_OAUTH_NO_BROWSER=1` | Only print the sign-in URL (also the default over SSH and on Linux without a display) |
+| `CYT_MCP_OAUTH_RETRY_SECONDS` | Minimum gap between automatic sign-in attempts per server (default 600) |
+| `CYT_MCP_OAUTH_DIR` | Token store location |
+| `CYT_MCP_OAUTH_KEYRING=0` | Keep the encryption key in a file instead of the OS keyring |
+
+The redirect listener binds `127.0.0.1` on a port derived from the server URL (33400–33899), so
+the registered redirect URI stays the same between sign-ins. The sign-in helper logs to
+`~/.config/cyt/mcp/oauth/login.log`.
 
 ## Build Your Own
 

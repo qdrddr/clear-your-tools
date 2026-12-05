@@ -17,7 +17,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 SDK_DIR="${ROOT}/sdk/python"
-DIST_DIR="${ROOT}/dist"
+# Fresh per-run output dir: the shared repo dist/ also holds clear-your-tools app artifacts
+# (uv build / task build), which must never be uploaded by this SDK publish.
+DIST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cyt-sdk-dist.XXXXXX")"
+trap 'rm -rf "${DIST_DIR}"' EXIT
 
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/../lib/shorten-paths.sh"
@@ -82,14 +85,20 @@ if [[ "${version}" != "${root_version}" ]]; then
 fi
 
 echo "publishing cyt-indexer-sdk==${version} to PyPI"
-mkdir -p "${DIST_DIR}"
 
 cd "${SDK_DIR}"
 # Wheel for the current platform only (CI builds all platforms with cibuildwheel).
 uv run maturin build --release --out "${DIST_DIR}"
 uv build --sdist --out-dir "${DIST_DIR}"
 
-uv publish --publish-url https://upload.pypi.org/legacy/ "${DIST_DIR}"/*
+shopt -s nullglob
+artifacts=("${DIST_DIR}"/cyt_indexer_sdk-"${version}"-*.whl "${DIST_DIR}"/cyt_indexer_sdk-"${version}".tar.gz)
+shopt -u nullglob
+if ((${#artifacts[@]} == 0)); then
+	echo "error: no cyt_indexer_sdk-${version} artifacts were built" >&2
+	exit 1
+fi
+uv publish --publish-url https://upload.pypi.org/legacy/ "${artifacts[@]}"
 
 cat <<EOF | shorten_paths
 published cyt-indexer-sdk==${version} to PyPI

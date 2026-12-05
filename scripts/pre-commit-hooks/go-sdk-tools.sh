@@ -6,25 +6,32 @@
 set -euo pipefail
 
 # shellcheck disable=SC2034
-GO_SDK_TOOL_GOFUMPT='mvdan.cc/gofumpt@v0.11.0'
+GO_SDK_TOOL_GOFUMPT='mvdan.cc/gofumpt@v0.12.0'
 # shellcheck disable=SC2034
-GO_SDK_TOOL_GOIMPORTS='golang.org/x/tools/cmd/goimports@v0.49.0'
+GO_SDK_TOOL_GOIMPORTS='golang.org/x/tools/cmd/goimports@v0.53.0'
 # shellcheck disable=SC2034
-GO_SDK_TOOL_STATICCHECK='honnef.co/go/tools/cmd/staticcheck@v0.8.0'
+GO_SDK_TOOL_STATICCHECK='honnef.co/go/tools/cmd/staticcheck@v0.8.2'
 # shellcheck disable=SC2034
-GO_SDK_TOOL_GOCRITIC='github.com/go-critic/go-critic/cmd/gocritic@v0.14.4'
-# go-critic v0.14.4 still pins x/tools v0.38.0, which cannot read Go 1.27 export data.
+GO_SDK_TOOL_GOCRITIC='github.com/go-critic/go-critic/cmd/gocritic@v0.15.0'
+# go-critic v0.15.0 still pins x/tools v0.49.0; keep x/tools in step with goimports so it reads current Go export data.
 # shellcheck disable=SC2034
-GO_SDK_TOOL_GOCRITIC_XTOOLS='golang.org/x/tools@v0.49.0'
+GO_SDK_TOOL_GOCRITIC_XTOOLS='golang.org/x/tools@v0.53.0'
 # shellcheck disable=SC2034
-GO_SDK_TOOL_GOSEC='github.com/securego/gosec/v2/cmd/gosec@v2.28.0'
+GO_SDK_TOOL_GOSEC='github.com/securego/gosec/v2/cmd/gosec@v2.30.0'
 
 go_sdk_tools_bin_dir() {
+	local dir
 	if [[ -n "${GOBIN:-}" ]]; then
-		printf '%s\n' "${GOBIN}"
-		return 0
+		dir="${GOBIN}"
+	else
+		dir="${GOPATH:-${HOME}/go}/bin"
 	fi
-	printf '%s/bin\n' "${GOPATH:-${HOME}/go}"
+	# On Windows GOBIN/GOPATH are Windows paths (C:\Users\...). Callers prepend this directory
+	# to PATH, where the drive colon would split the entry.
+	if command -v cygpath >/dev/null 2>&1; then
+		dir="$(cygpath -u "${dir}")"
+	fi
+	printf '%s\n' "${dir}"
 }
 
 go_sdk_tools_path() {

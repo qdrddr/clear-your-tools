@@ -1,5 +1,5 @@
 @echo off
-:: Run `scripts\pre-commit-hooks\prek-loop.cmd --short --one-run` iteratively, do not omit or comment out issues, instead investigate root cause and fix the. Preserve the functionality.
+:: Run `scripts\pre-commit-hooks\prek-loop.cmd --short --one-run` iteratively, do not omit or comment out issues, instead investigate root cause and fix the issue. Preserve the functionality.
 setlocal EnableExtensions
 
 set "RTK_SUPPRESS_HOOK_WARNING=1"

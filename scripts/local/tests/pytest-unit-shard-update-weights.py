@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -69,7 +70,7 @@ def main() -> int:
             ],
             cwd=args.root,
             env={
-                **dict(**{k: v for k, v in __import__("os").environ.items()}),
+                **os.environ,
                 "CYT_RUN_INTEGRATION_TESTS": "",
                 "CYT_RUN_QA_TESTS": "",
                 "CYT_RUN_RUNTIME_TESTS": "",

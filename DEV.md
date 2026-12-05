@@ -16,6 +16,8 @@ Install on your machine before the setup steps below:
 | **`ast-grep`** CLI | `ast-grep` / `ast-scan` prek hooks ([install](https://ast-grep.github.io/guide/quick-start.html#install)) |
 | **C toolchain** | [`sdk/c/`](sdk/c/) examples and cgo; same as Rust FFI build |
 | **clang-format, clang-tidy, cppcheck, cpplint** | C SDK pre-commit hooks (macOS: `brew install llvm cppcheck cpplint`) |
+| **bash ≥ 4.4** | Dev, test and prek scripts under `scripts/` (`mapfile`, `declare -A`, empty arrays under `set -u`). Stock macOS `/bin/bash` is 3.2: `brew install bash` and put Homebrew's `bin` first in `PATH`. Windows: Git for Windows bash |
+| `rtk` | Output shortener. Optional for `task` (`Taskfile.yml` uses it only when it is on `PATH` and runs the plain command otherwise); needed for `prek run -a`, because several hooks in `.pre-commit-config.yaml` call it directly |
 
 Registry E2E (published crates/PyPI/npm only) needs `cargo`, `npm`, and network access — see [`sdk/e2e/README.md`](sdk/e2e/README.md).
 
@@ -47,12 +49,18 @@ From PyPI (proxy + pruners):
 uv pip install 'clear-your-tools[all]'
 ```
 
-Copy API keys (or use `~/.config/cyt/.env`):
+Copy API keys into `~/.config/cyt/.env` (the default `bm25` pipeline needs none; `DEEPINFRA_API_KEY`
+is used by the reranker and `OPENROUTER_API_KEY` by the upstream and the optional LLM stage):
 
 ```bash
-cp .env.example .env
-# Edit .env — at minimum DEEPINFRA_API_KEY (reranker) and OPENROUTER_API_KEY (upstream + optional LLM stage)
+mkdir -p ~/.config/cyt
+cp .env.example ~/.config/cyt/.env   # then fill in the values
 ```
+
+A `./.env` or `./config.yaml` in the checkout is ignored unless you opt in, because cyt treats the
+current directory as possibly untrusted. For local-config development export `CYT_LOAD_CWD_ENV=1`
+and/or `CYT_LOAD_CWD_CONFIG=1` (or pass `--config ./config.yaml`). See
+[Environment variables](CONFIG.md#environment-variables).
 
 ## Dev CLI
 
@@ -135,6 +143,30 @@ uv run cyt proxy --port 8834
 ```
 
 Other CLI entry points work the same way with `uv run` (for example `uv run cyt stats totals`).
+
+Hook wrappers (`src/cyt/hook/uv.sh`, `src/cyt/hook/uv.ps1`; dev shortcuts `scripts/cyt-uv.sh` and
+`scripts/cyt-uv.ps1`) pick how to start cyt in this order, first match wins:
+
+1. the wrapper sits inside a clear-your-tools checkout: `uv run` in that checkout;
+2. `cyt-invocation.json` next to it says `mode: dev`: `uv run` in its `repo_root`;
+3. `CYT_DEV_REPO` names a checkout: `uv run` in that checkout;
+4. otherwise `uv tool run` (package and executable from `cyt-invocation.json` when present).
+
+### Windows line endings
+
+[`.gitattributes`](.gitattributes) checks text files out with LF on every OS (overriding
+`core.autocrlf=true`) and `*.ps1`, `*.cmd`, `*.bat` with CRLF. Files checked out before that rule
+keep their old line endings until Git rewrites them; a stale CRLF `*.sh` fails in bash with
+`$'\r': command not found`. To refresh a clone, commit or stash your work first, then run in Git Bash
+or PowerShell:
+
+```bash
+git rm --cached -r -q .
+git reset --hard
+```
+
+To refresh a single file instead: `git checkout -- scripts/cyt-uv.sh` (only when it has no local
+changes; delete it first if Git reports nothing to do).
 
 ## Repository layout
 
@@ -326,13 +358,14 @@ from cyt.common.path_constants import DECOMPOSED_PREFIX
 
 ## Configuration reference
 
-Main config file: `config.yaml` in the working directory, or
-[`~/.config/cyt/config.yaml`](~/.config/cyt/config.yaml) (created on first run).
+Main config file: [`~/.config/cyt/config.yaml`](~/.config/cyt/config.yaml) (created on first run), or
+the file passed with `--config`. `config.yaml` in the working directory is read only with
+`CYT_LOAD_CWD_CONFIG=1`.
 Run `cyt setup` for an interactive wizard that writes the user config and optional `~/.config/cyt/.env`.
 Bundled defaults ship in the package as `cyt.config.defaults.yaml`.
 
 User-facing guides (pricing overrides, `rerank` → `llm` pipeline, OpenRouter vs OpenAI pruning models):
-[README.md — Configuration](README.md#configuration).
+[CONFIG.md — Configuration](CONFIG.md#configuration).
 
 | Section                                                     | Purpose                                                    |
 | ----------------------------------------------------------- | ---------------------------------------------------------- |
@@ -369,6 +402,10 @@ Environment variables (see [`.env.example`](.env.example)):
 
 - `DEEPINFRA_API_KEY` — reranker stage
 - `OPENROUTER_API_KEY` — upstream forwarding and optional LLM stage
+
+Behaviour switches (`CYT_LOAD_CWD_CONFIG`, `CYT_LOAD_CWD_ENV`, `CYT_TRUST_WORKSPACE_CONFIG`,
+`CYT_MCP_WORKSPACE_TRUST`, `CYT_MCP_OAUTH*`, ...) are listed in
+[CONFIG.md — Environment variables](CONFIG.md#environment-variables).
 
 ## Estimate savings on a captured request
 

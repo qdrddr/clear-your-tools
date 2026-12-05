@@ -1,0 +1,11 @@
+# Keep the SHA-pinned GitHub Actions in .github/workflows/*.yml current. Dependabot
+# updates both the commit SHA and the trailing "# vX.Y.Z" comment.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    # Supply-chain cooldown: only propose releases that have been public for a week.
+    cooldown:
+      default-days: 7

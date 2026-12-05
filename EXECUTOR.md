@@ -2,9 +2,11 @@
 
 [Executor](https://github.com/UsefulSoftwareCo/executor) is a local MCP aggregator and
 Code Mode sandbox. Clear Your Tools integrates with Executor **only in hook injection mode**
-(`pruning.inject_via: hook`) when `executor` is listed in `pruning.tools.hook.tools_from`
-(scalar or YAML list; default is `[mcpc]` only) in `~/.config/cyt/config.yaml`. Proxy injection
-does not use Executor. Multiple hook sources can be active at once; executor tools are tagged
+(`agents.<agent>.tools.inject_via: hook`) when `executor` is listed in `tools.hook.tools_from`
+(scalar or YAML list; default is `[cyt_mcp]` only) in `~/.config/cyt/config.yaml`. Older configs that
+still use `pruning.inject_via` / `pruning.tools.hook.*` keep working until `cyt config migrate`
+rewrites them (see [CONFIG.md](CONFIG.md#schema-migration)). Proxy injection does not use Executor.
+Multiple hook sources can be active at once; executor tools are tagged
 `cyt_catalog_source: executor` in the master catalog.
 
 ---
@@ -19,7 +21,8 @@ executor web              # open the web UI in your browser
 
 The integrations page is usually at:
 
-<http://localhost:4789/integrations>
+<http://localhost:4789/integrations> (the default `tools.hook.executor_url` is
+`http://localhost:4789`)
 
 ---
 
@@ -41,7 +44,7 @@ export EXECUTOR_TOKEN='<your-token>'
 ```
 
 Or add it to `~/.config/cyt/.env`. CYT reads the env var named by
-`pruning.tools.hook.executor_token_var` (default: `EXECUTOR_TOKEN`).
+`tools.hook.executor_token_var` (default: `EXECUTOR_TOKEN`).
 
 ---
 
@@ -50,8 +53,8 @@ Or add it to `~/.config/cyt/.env`. CYT reads the env var named by
 With Executor running and at least one MCP server configured:
 
 - **Hook injection** — `cyt hook` fetches tools from `http://localhost:4789` (override with
-  `pruning.tools.hook.executor_url` in `~/.config/cyt/config.yaml`). Requires
-  `pruning.inject_via: hook`.
+  `tools.hook.executor_url` in `~/.config/cyt/config.yaml`). Requires
+  `agents.<agent>.tools.inject_via: hook`.
 - **Proxy injection** — does not use Executor; tools are pruned from the upstream request body.
 - **Offline snapshot** — `cyt executor save` writes the current catalog to
   `~/.config/cyt/mcp-definitions.json`.

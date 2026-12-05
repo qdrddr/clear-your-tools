@@ -17,8 +17,13 @@ if [[ ! -x "${napi_bin}" ]]; then
 	exit 1
 fi
 
+# Dedicated target subdir: the node-feature cdylib has the same file name as the C FFI
+# library (cyt_indexer.dll / libcyt_indexer.so), so sharing <target>/<triple>/release
+# with sdk/c/scripts/build-c-lib.sh and cyt-native-ensure lets one overwrite the other.
+napi_target_dir="${CARGO_TARGET_DIR:-${ROOT}/target}/napi"
+
 cd "${ROOT}/sdk/typescript"
-exec env CARGO_TARGET_DIR="${ROOT}/target" \
+exec env CARGO_TARGET_DIR="${napi_target_dir}" \
 	"${napi_bin}" build --platform --release \
 	--manifest-path "${manifest}" \
 	-p cyt-indexer --features node --no-default-features \

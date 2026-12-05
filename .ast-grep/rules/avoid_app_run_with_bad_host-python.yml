@@ -8,7 +8,8 @@ note: >-
   [OWASP A01:2021]: Broken Access Control
   [REFERENCES]
        https://owasp.org/Top10/A01_2021-Broken_Access_Control
-ast-grep-essentials: true
+metadata:
+  ast-grep-essentials: true
 utils:
   MATCH_PATTERN_app_run:
     kind: call

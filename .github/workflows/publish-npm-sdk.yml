@@ -24,11 +24,16 @@
 #    this workflow runs automatically (workflow_run) in parallel with PyPI SDK and
 #    C FFI GitHub Release publish. Polls crates.io briefly before building native bindings.
 #
-# Manual runs: workflow_dispatch (optional version input).
+# Manual runs: workflow_dispatch (optional version input; with a version, the tag vX.Y.Z
+# is checked out and must exist).
+#
+# Jobs: build-native (one .node per target, from the release tag) -> package (stages all
+# bindings, builds JS, `npm pack`) -> publish (id-token: write; only installs a pinned npm
+# and publishes the packed tarball). Untrusted values reach run: scripts only through env.
 #
 # Troubleshooting misleading E404 on publish:
 #   - Trusted publisher repo / workflow / environment mismatch → npm returns 404, not 403
-#   - npm CLI must be >= 11.5.1 (this workflow upgrades npm explicitly)
+#   - npm CLI must be >= 11.5.1 (the publish job installs a pinned npm)
 #   - Cannot republish an existing version (bump semver before re-running CI)
 
 name: 2. Publish cyt-indexer-sdk to npm
@@ -57,7 +62,9 @@ jobs:
     outputs:
       version: ${{ steps.parse.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Resolve version
         id: parse
@@ -78,7 +85,9 @@ jobs:
     env:
       CYT_RELEASE_VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Wait for crates.io
         run: sdk/e2e/scripts/wait-registry.sh crate
@@ -92,6 +101,9 @@ jobs:
       needs.resolve-version.result == 'success' &&
       (needs.wait-for-crate.result == 'success' || needs.wait-for-crate.result == 'skipped')
     runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
+      TARGET: ${{ matrix.target }}
     strategy:
       fail-fast: false
       matrix:
@@ -100,6 +112,14 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+          # musl (Alpine): cross-compiled with `napi build -x` (cargo-zigbuild + zig), the
+          # napi-rs v3 recommendation for musl targets.
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            cross: true
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            cross: true
           - os: macos-latest
             target: aarch64-apple-darwin
           - os: macos-latest
@@ -109,23 +129,40 @@ jobs:
           - os: windows-11-arm
             target: aarch64-pc-windows-msvc
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # workflow_run checks out default-branch HEAD otherwise; build exactly the tag.
+          ref: ${{ needs.resolve-version.outputs.version != '' && format('refs/tags/v{0}', needs.resolve-version.outputs.version) || github.sha }}
 
       - name: Prepare Cargo workspace for CI
         run: bash scripts/ci/prepare-cargo-workspace.sh
 
       - name: Install Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Install zig (musl cross build)
+        if: matrix.cross
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.17.1
+
+      - name: Install cargo-zigbuild (musl cross build)
+        if: matrix.cross
+        env:
+          # Pinned instead of letting `napi build -x` auto-install the latest release.
+          CARGO_ZIGBUILD_VERSION: "0.24.1"
+        run: cargo install cargo-zigbuild --locked --version "${CARGO_ZIGBUILD_VERSION}"
 
       - name: Configure Cargo for Windows network reliability
         if: runner.os == 'Windows'
@@ -138,7 +175,7 @@ jobs:
           EOF
 
       - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
@@ -149,11 +186,12 @@ jobs:
         run: npm ci
 
       - name: Set package version
-        if: needs.resolve-version.outputs.version != ''
+        if: env.VERSION != ''
         working-directory: sdk/typescript
+        shell: bash
         run: |
-          echo "Setting cyt-indexer-sdk version to ${{ needs.resolve-version.outputs.version }}"
-          npm version "${{ needs.resolve-version.outputs.version }}" --no-git-tag-version --allow-same-version
+          echo "Setting cyt-indexer-sdk version to ${VERSION}"
+          npm version "${VERSION}" --no-git-tag-version --allow-same-version
 
       - name: Fetch Rust dependencies
         shell: bash
@@ -164,7 +202,7 @@ jobs:
           for attempt in 1 2 3 4 5; do
             if cargo fetch \
               --manifest-path sdk/rust/cyt-indexer/Cargo.toml \
-              --target "${{ matrix.target }}"; then
+              --target "${TARGET}"; then
               exit 0
             fi
             echo "cargo fetch failed (attempt ${attempt}/5), retrying in $((attempt * 15))s..."
@@ -178,8 +216,13 @@ jobs:
         shell: bash
         env:
           CARGO_NET_RETRY: 10
+          CROSS: ${{ matrix.cross && 'true' || 'false' }}
         run: |
           set -euo pipefail
+          cross_args=()
+          if [[ "${CROSS}" == "true" ]]; then
+            cross_args=(--cross-compile)
+          fi
           for attempt in 1 2 3 4 5; do
             if npx napi build --platform --release \
               --manifest-path ../rust/cyt-indexer/Cargo.toml \
@@ -189,7 +232,8 @@ jobs:
               --output-dir . \
               --js native.cjs \
               --dts native.d.ts \
-              --target "${{ matrix.target }}"; then
+              --target "${TARGET}" \
+              ${cross_args[@]+"${cross_args[@]}"}; then
               exit 0
             fi
             echo "napi build failed (attempt ${attempt}/5), retrying in $((attempt * 15))s..."
@@ -201,17 +245,32 @@ jobs:
       - name: Stage native binding
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          files=(sdk/typescript/cyt-indexer-sdk.*.node sdk/rust/cyt-indexer/cyt-indexer-sdk.*.node)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "::error::No .node file produced by napi build"
+          # Only the freshly built binding: never pick up stray .node files elsewhere.
+          files=(sdk/typescript/cyt-indexer-sdk.*.node)
+          if [ ${#files[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one .node from napi build, found ${#files[@]}: ${files[*]}"
             ls -la sdk/typescript/
-            ls -la sdk/rust/cyt-indexer/ || true
             exit 1
           fi
-          mkdir -p "artifacts/bindings-${{ matrix.target }}"
-          cp "${files[@]}" "artifacts/bindings-${{ matrix.target }}/"
-          ls -la "artifacts/bindings-${{ matrix.target }}/"
+          case "${TARGET}:${files[0]##*/}" in
+            x86_64-unknown-linux-gnu:cyt-indexer-sdk.linux-x64-gnu.node | \
+            aarch64-unknown-linux-gnu:cyt-indexer-sdk.linux-arm64-gnu.node | \
+            x86_64-unknown-linux-musl:cyt-indexer-sdk.linux-x64-musl.node | \
+            aarch64-unknown-linux-musl:cyt-indexer-sdk.linux-arm64-musl.node | \
+            x86_64-pc-windows-msvc:cyt-indexer-sdk.win32-x64-msvc.node | \
+            aarch64-pc-windows-msvc:cyt-indexer-sdk.win32-arm64-msvc.node | \
+            x86_64-apple-darwin:cyt-indexer-sdk.darwin-x64.node | \
+            aarch64-apple-darwin:cyt-indexer-sdk.darwin-arm64.node) ;;
+            *)
+              echo "::error::binding ${files[0]} does not match ${TARGET}"
+              exit 1
+              ;;
+          esac
+          mkdir -p "artifacts/bindings-${TARGET}"
+          cp "${files[@]}" "artifacts/bindings-${TARGET}/"
+          ls -la "artifacts/bindings-${TARGET}/"
 
       - name: Verify Mach-O LINKEDIT alignment (macOS 27+)
         if: contains(matrix.target, 'apple-darwin')
@@ -219,15 +278,15 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          files=(artifacts/bindings-${{ matrix.target }}/cyt-indexer-sdk.*.node)
+          files=("artifacts/bindings-${TARGET}"/cyt-indexer-sdk.*.node)
           if ((${#files[@]} == 0)); then
-            echo "::error::no .node binding found for ${{ matrix.target }}"
+            echo "::error::no .node binding found for ${TARGET}"
             exit 1
           fi
           bash scripts/ci/verify-mach-o-linkedit.sh "${files[@]}"
 
       - name: Upload native binding
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bindings-${{ matrix.target }}
           path: artifacts/bindings-${{ matrix.target }}/
@@ -235,7 +294,7 @@ jobs:
 
       - name: Upload native loader stubs
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: native-loader-stubs
           path: |
@@ -243,59 +302,50 @@ jobs:
             sdk/typescript/native.d.ts
           if-no-files-found: error
 
-  publish:
-    name: Upload SDK to npm
+  package:
+    # Unprivileged: assembles exactly what `npm publish` used to upload from sdk/typescript
+    # (all bindings + loader stubs + dist/) and packs it, so the OIDC job runs no npm ci/build.
+    name: Pack SDK for npm
     needs: [build-native, resolve-version]
     if: |
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-latest
-    environment:
-      name: npm-sdk
-      url: https://www.npmjs.com/package/cyt-indexer-sdk
-    permissions:
-      id-token: write
-      attestations: write
+    env:
+      VERSION: ${{ needs.resolve-version.outputs.version }}
     steps:
-      - name: Checkout
-        uses: actions/checkout@v6
+      - name: Checkout release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.resolve-version.outputs.version != '' && format('refs/tags/v{0}', needs.resolve-version.outputs.version) || github.sha }}
 
       - name: Install Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: "24"
-          registry-url: https://registry.npmjs.org
           cache: npm
           cache-dependency-path: sdk/typescript/package-lock.json
-
-      - name: Upgrade npm for trusted publishing
-        run: |
-          npm install -g npm@latest
-          npm --version
-          node --version
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Install dependencies
         working-directory: sdk/typescript
         run: npm ci
 
       - name: Set package version
-        if: needs.resolve-version.outputs.version != ''
+        if: env.VERSION != ''
         working-directory: sdk/typescript
         run: |
-          echo "Setting cyt-indexer-sdk version to ${{ needs.resolve-version.outputs.version }}"
-          npm version "${{ needs.resolve-version.outputs.version }}" --no-git-tag-version --allow-same-version
+          echo "Setting cyt-indexer-sdk version to ${VERSION}"
+          npm version "${VERSION}" --no-git-tag-version --allow-same-version
 
       - name: Download native loader stubs
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: native-loader-stubs
           path: sdk/typescript
 
       - name: Download native bindings
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: bindings-*
           merge-multiple: true
@@ -307,12 +357,18 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
+          dups="$(find artifacts -name '*.node' -exec basename {} \; | sort | uniq -d)"
+          if [ -n "$dups" ]; then
+            echo "::error::duplicate bindings: $dups"
+            exit 1
+          fi
           while IFS= read -r -d '' file; do
             mv -f "$file" .
           done < <(find artifacts -name '*.node' -print0)
           rm -rf artifacts
           mapfile -t nodes < <(find . -maxdepth 1 -name 'cyt-indexer-sdk.*.node' -print | sort)
-          expected=6
+          # linux x64/arm64 gnu + musl, darwin x64/arm64, win32 x64/arm64
+          expected=8
           if [ "${#nodes[@]}" -ne "${expected}" ]; then
             echo "::error::Expected ${expected} platform .node files in package root, found ${#nodes[@]}"
             printf '%s\n' "${nodes[@]}"
@@ -325,6 +381,67 @@ jobs:
         working-directory: sdk/typescript
         run: npm run build:js
 
-      - name: Publish to npm
+      - name: Pack npm tarball
         working-directory: sdk/typescript
-        run: npm publish --access public
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p ../../npm-package
+          npm pack --pack-destination ../../npm-package
+          ls -la ../../npm-package
+          tar -tzf ../../npm-package/*.tgz
+
+      - name: Upload npm tarball
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-package
+          path: npm-package/*.tgz
+          if-no-files-found: error
+
+  publish:
+    name: Upload SDK to npm
+    needs: [package, resolve-version]
+    if: |
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    environment:
+      name: npm-sdk
+      url: https://www.npmjs.com/package/cyt-indexer-sdk
+    permissions:
+      id-token: write
+    env:
+      # Trusted publishing needs npm >= 11.5.1; pinned for reproducibility.
+      NPM_VERSION: "12.2.3"
+    steps:
+      - name: Install Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+          registry-url: https://registry.npmjs.org
+          # No dependency cache in the OIDC job (cache-poisoning guidance for trusted publishing).
+          package-manager-cache: false
+
+      - name: Install pinned npm for trusted publishing
+        run: |
+          npm install -g "npm@${NPM_VERSION}"
+          npm --version
+          node --version
+
+      - name: Download npm tarball
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-package
+          path: npm-package
+
+      - name: Publish to npm
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tarballs=(npm-package/*.tgz)
+          if [ ${#tarballs[@]} -ne 1 ]; then
+            echo "::error::Expected exactly one npm tarball, found ${#tarballs[@]}"
+            exit 1
+          fi
+          npm publish "./${tarballs[0]}" --access public

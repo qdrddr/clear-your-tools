@@ -1,5 +1,10 @@
 # Codex
 
+> **Windows / platform note:** the `hooks.json` here uses POSIX `VAR=value command` syntax, which
+> fails when the agent runs hooks through `cmd.exe` or PowerShell. Prefer `cyt hook codex`: it
+> writes platform-correct hook commands and wrapper scripts on Windows, macOS and Linux. The
+> `hooks/*.sh` wrappers need bash (Git Bash on Windows).
+
 Point Codex at the proxy (same pattern as Claude Code) and enable skills injection.
 
 ## Skills hook (`cyt hook`)
@@ -20,7 +25,8 @@ Codex hooks** — Codex runs hooks with a minimal `PATH` (`shell_environment_pol
 so `uv` is usually not found and the hook fails before any logging.
 
 For local development, point the hook at the absolute path to
-[`hooks/cyt-skills.sh`](./hooks/cyt-skills.sh) (uses the repo `.venv/bin/python`). Set
+[`hooks/cyt-skills.sh`](./hooks/cyt-skills.sh) (uses the repo `.venv/bin/python`, or
+`.venv/Scripts/python.exe` on Windows). Set
 `CYT_SKILLS_DEBUG=1` in the environment or pass `--debug` via a wrapper to log stdin to
 `.debug/hooks/` (Codex project `cwd`) and `~/.config/cyt/debug/hooks/`.
 

@@ -8,7 +8,12 @@ if [[ -d /opt/homebrew/opt/llvm/bin ]]; then
 elif [[ -d /usr/local/opt/llvm/bin ]]; then
 	export PATH="/usr/local/opt/llvm/bin:${PATH}"
 elif [[ -n "${PROGRAMFILES:-}" && -d "${PROGRAMFILES}/LLVM/bin" ]]; then
-	export PATH="${PROGRAMFILES}/LLVM/bin:${PATH}"
+	# PROGRAMFILES is a Windows path (C:\Program Files); its drive colon would split PATH.
+	llvm_bin="${PROGRAMFILES}/LLVM/bin"
+	if command -v cygpath >/dev/null 2>&1; then
+		llvm_bin="$(cygpath -u "${llvm_bin}")"
+	fi
+	export PATH="${llvm_bin}:${PATH}"
 elif [[ -d "${HOME}/tools/llvm/bin" ]]; then
 	export PATH="${HOME}/tools/llvm/bin:${PATH}"
 fi

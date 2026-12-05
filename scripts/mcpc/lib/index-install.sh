@@ -41,23 +41,54 @@ install_step_optional() {
 	install_step "$label" "$@" || true
 }
 
+# Print the SHA-256 of a file (GNU coreutils, macOS shasum, or Python as a last resort).
+install_sha256_file() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | awk '{print $1}'
+	elif command -v shasum >/dev/null 2>&1; then
+		shasum -a 256 "$1" | awk '{print $1}'
+	else
+		python3 -c 'import hashlib,sys;print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
+	fi
+}
+
+# Download a vendor installer from a tag-pinned URL, verify its SHA-256, then run it.
+# Usage: install_curl_bash LABEL URL SHA256 [installer args...]
 install_curl_bash() {
 	local label="$1"
 	local url="$2"
-	shift 2
+	local expected_sha="$3"
+	shift 3
 	if [[ "$INSTALL_DRY_RUN" -eq 1 ]]; then
 		echo
 		echo "=== $label ==="
-		printf 'DRY   curl -fsSL %q | bash -s --' "$url"
+		printf 'DRY   curl -fsSL %q (sha256 %s) | bash -s --' "$url" "$expected_sha"
 		printf ' %q' "$@"
 		echo
 		return 0
 	fi
-	if curl -fsSL "$url" | bash -s -- "$@"; then
+	local tmp actual rc=0
+	tmp="$(mktemp "${TMPDIR:-/tmp}/cyt-install.XXXXXX")"
+	if ! curl -fsSL "$url" -o "$tmp"; then
+		rm -f "$tmp"
+		echo "FAIL  INSTALL  $label (download failed: $url)" >&2
+		INSTALL_FAIL=$((INSTALL_FAIL + 1))
+		return 1
+	fi
+	actual="$(install_sha256_file "$tmp")"
+	if [[ "$actual" != "$expected_sha" ]]; then
+		rm -f "$tmp"
+		echo "FAIL  INSTALL  $label (sha256 mismatch: expected $expected_sha, got $actual)" >&2
+		INSTALL_FAIL=$((INSTALL_FAIL + 1))
+		return 1
+	fi
+	bash "$tmp" "$@" || rc=$?
+	rm -f "$tmp"
+	if [[ "$rc" -eq 0 ]]; then
 		echo "OK  INSTALL  $label"
 		return 0
 	fi
-	echo "FAIL  INSTALL  $label (exit $?)" >&2
+	echo "FAIL  INSTALL  $label (exit $rc)" >&2
 	INSTALL_FAIL=$((INSTALL_FAIL + 1))
 	return 1
 }
@@ -128,32 +159,42 @@ run_local_search_install() {
 	install_step_optional "brew rtk" brew install rtk || true
 
 	echo
+	# Installer scripts come from release-tag URLs (not /main) and are SHA-256 checked before
+	# running. Package versions below are pinned; bump version and hash together.
 	echo "=== curl installers ==="
-	install_curl_bash "codebase-memory-mcp" \
-		https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh \
+	# The installer defaults to releases/latest for the binary; pin it to the same tag (it checks
+	# the archive against that release's checksums.txt).
+	CBM_DOWNLOAD_URL=https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1 \
+		install_curl_bash "codebase-memory-mcp" \
+		https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/v0.12.1/install.sh \
+		13049c7cc51bc508d68b8ecb8a9fd9574ecb7c6f2c9dd5a19bf7d4c187321145 \
 		--ui --skip-config true || true
-	install_curl_bash "fff-mcp" https://dmtrkovalenko.dev/install-fff-mcp.sh || true
+	# Same script dmtrkovalenko.dev/install-fff-mcp.sh redirects to, at a release tag; it
+	# verifies the fff-mcp binary against its own pinned checksums.
+	install_curl_bash "fff-mcp" \
+		https://raw.githubusercontent.com/dmtrKovalenko/fff/v0.11.0/install-mcp.sh \
+		d5153af417a4aaefd1d8ebc5c1ce13f3be14a68112258d1b74e3836b4a69fb12 || true
 
 	echo
 	echo "=== npm global ==="
-	install_npm_global "context-mode" context-mode || true
-	install_npm_global "codegraph" @colbymchenry/codegraph || true
-	install_npm_global "executor" executor || true
+	install_npm_global "context-mode" context-mode@2.2.6 || true
+	install_npm_global "codegraph" @colbymchenry/codegraph@1.6.7 || true
+	install_npm_global "executor" executor@1.6.11 || true
 	install_npm_global "gitnexus" \
 		--allow-scripts=gitnexus,@ladybugdb/core,@scarf/scarf,onnxruntime-node,tree-sitter,tree-sitter-c-sharp,tree-sitter-cpp,tree-sitter-go,tree-sitter-java,tree-sitter-javascript,tree-sitter-php,tree-sitter-python,tree-sitter-ruby,tree-sitter-rust,tree-sitter-typescript,sharp,protobufjs \
-		gitnexus || true
+		gitnexus@1.6.12 || true
 
 	echo
 	echo "=== uv tool ==="
-	install_uv_tool "jcodemunch-mcp" "jcodemunch-mcp[all]" || true
-	install_uv_tool "graphify" "graphifyy[all]" || true
-	install_uv_tool "semble" semble || true
-	install_uv_tool "code-review-graph" code-review-graph || true
+	install_uv_tool "jcodemunch-mcp" "jcodemunch-mcp[all]==1.108.527" || true
+	install_uv_tool "graphify" "graphifyy[all]==0.9.126" || true
+	install_uv_tool "semble" "semble==0.8.0" || true
+	install_uv_tool "code-review-graph" "code-review-graph==2.4.0" || true
 
 	echo
 	echo "=== cargo install ==="
-	install_step_optional "hedl-mcp" cargo install hedl-mcp || true
-	install_step_optional "lean-ctx" cargo install lean-ctx || false
+	install_step_optional "hedl-mcp" cargo install --locked --version 2.0.0 hedl-mcp || true
+	install_step_optional "lean-ctx" cargo install --locked --version 3.12.11 lean-ctx || false
 
 	echo
 	echo "=== Tool setup / registration ==="

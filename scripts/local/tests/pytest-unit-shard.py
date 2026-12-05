@@ -9,8 +9,10 @@ Assignment strategies:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
+import sys
 from pathlib import Path
 
 
@@ -115,6 +117,10 @@ def audit_balance(root: Path, shards: int, strategy: str) -> dict[str, object]:
 
 
 def main() -> int:
+    # Shell callers read one name per line with `mapfile -t`; text-mode stdout on Windows
+    # writes CRLF, which leaves a trailing CR on every name (cargo then finds no such target).
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(newline="\n")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard", type=int, help="0-based shard index")
     parser.add_argument("--shards", type=int, help="total shard count")

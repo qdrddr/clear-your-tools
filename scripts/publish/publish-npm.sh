@@ -10,7 +10,8 @@
 # Prerequisites:
 #   - Version already synced (./scripts/publish/sync-version.sh or publish-git.sh)
 #   - npm login (one-time; OIDC cannot create a brand-new package)
-#   - Every cyt-indexer-sdk.*.node for all six platforms in sdk/typescript/
+#   - Every cyt-indexer-sdk.*.node for all eight targets in sdk/typescript/
+#     (linux x64/arm64 gnu + musl, darwin x64/arm64, win32 x64/arm64)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

@@ -36,6 +36,9 @@
 
 set -uo pipefail
 
+# shellcheck source=scripts/lib/require-bash.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/require-bash.sh"
+
 SHORT=false
 ONE_RUN=false
 NO_GIT_ADD=false

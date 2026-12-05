@@ -26,13 +26,20 @@ ensure_ffi() {
 	triplet="$(host_triplet)"
 	native_dir="${staging}/sdk/go/native/${triplet}"
 
+	# Windows has no static archive: libcyt_indexer.a there is a MinGW import library
+	# for cyt_indexer.dll, so a static-only install would leave a layout that cannot start.
+	local static_flag=(-static-only)
+	case "${triplet}" in
+	*-pc-windows-*) static_flag=() ;;
+	esac
+
 	echo "Running sdk/go cyt-native-ensure..." >&2
 	(
 		cd "${staging}/sdk/go"
 		CYT_RELEASE_VERSION="${version}" go run ./cmd/cyt-native-ensure \
 			-version "${version}" \
 			-native-dir "${native_dir}" \
-			-static-only \
+			"${static_flag[@]}" \
 			-force
 	)
 }

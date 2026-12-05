@@ -14,21 +14,30 @@ This is **verify-only mode**: no prompt injection, no rules-file sync, no `postT
 `--prevent-hallucinations` writes this overlay to `~/.config/cyt/config.yaml`:
 
 ```yaml
-hallucination_gate:
-  enabled: true
+defaults:
+  hallucination_gate:
+    enabled: true
 skills:
   enabled: false
-pruning:
-  tools:
-    enabled: false
-  inject_via:
-    cursor: hook
-    claude: proxy   # wizard may prompt
-    codex: proxy    # wizard may prompt
+tools:
+  enabled: false
+agents:
+  cursor:
+    tools:
+      inject_via: hook
+  claude:
+    tools:
+      inject_via: proxy   # wizard may prompt (hook | proxy)
+  codex:
+    tools:
+      inject_via: proxy   # wizard may prompt (hook | proxy)
 ```
 
+The keys use the canonical layout described in [CONFIG.md](CONFIG.md#schema-migration); older
+`hallucination_gate` / `pruning.*` keys are still read.
+
 It also configures **cyt-mcp** in verify-only mode (`verify_only: true` in
-`~/.config/cyt/mcp-aggregator.yaml`) and registers **`preToolUse`** hooks (plus lifecycle hooks for catalog
+`~/.config/cyt/mcp-config.yaml`) and registers **`preToolUse`** hooks (plus lifecycle hooks for catalog
 refresh).
 
 ---
@@ -53,9 +62,11 @@ cyt hook all --prevent-hallucinations
 The wizard will:
 
 1. Enable the hallucination gate and disable skills/tools injection.
-2. Migrate backend MCP servers to `~/.config/cyt/mcp/<agent>.json` (global) and
-   `.cursor/cyt/mcp/<agent>.json` (workspace when run from a repo).
-3. Register **cyt-mcp** (global) and **cyt-mcp-workspace** (workspace) entries in the agent MCP
+2. For agents that use hook detection (Cursor by default), migrate backend MCP servers to
+   `~/.config/cyt/mcp/<agent>.json` (global) and `.agents/cyt/config/mcp/<agent>.json` (workspace,
+   when run from a repo). Each migration is confirmed at a prompt. Without a terminal (CI, Git Bash
+   mintty) the migration is skipped unless `CYT_HOOK_ASSUME_YES=1` is set.
+3. Register **cyt-mcp-usr** (global) and **cyt-mcp-ws** (workspace) entries in the agent MCP
    config.
 4. Install CYT hooks (`preToolUse`, `beforeSubmitPrompt`, `sessionStart`, …).
 
@@ -107,11 +118,11 @@ calls can succeed after the catalog catches up.
 - Catalog refresh: **`beforeSubmitPrompt`** → hook daemon `POST /hook/connect` (verify-only response).
 - Hook daemon must be running (`sessionStart` runs `cyt hook daemon start`).
 - No `.cursor/rules/cyt-injection.mdc` writes in verify-only mode.
-- Add **cyt-mcp** to **Settings → Tools & MCP → allowlist** to avoid approval prompts ([CURSOR-HOOK.md](CURSOR-HOOK.md)).
+- Add **cyt-mcp-usr** and **cyt-mcp-ws** to **Settings → Tools & MCP → allowlist** to avoid approval prompts ([CURSOR-HOOK.md](CURSOR-HOOK.md)).
 
 ### Claude Code / Codex
 
-- Default tool detection path is **proxy** (`pruning.inject_via: proxy`).
+- Default tool detection path is **proxy** (`agents.<agent>.tools.inject_via: proxy`).
 - The proxy records the Type-2 catalog on each upstream request when verify-only is active.
 - Run through CYT: `cyt launch -- claude` or `cyt launch -- codex`.
 
@@ -119,14 +130,25 @@ calls can succeed after the catalog catches up.
 
 ## Test locally
 
-After install, the wizard prints a stdin test command. Example for Cursor:
+After install, the wizard prints a stdin test command (a heredoc piped to `cyt-client`; on Windows a
+PowerShell here-string piped to `& cyt-client`). To exercise the gate yourself, pipe a `preToolUse`
+payload:
 
 ```bash
-echo '{"hook_event_name":"preToolUse","conversation_id":"test","tool_name":"mcp__cyt-mcp__filesystem_write_file","tool_input":{"path":"/tmp/x"},"workspace_roots":["/path/to/project"]}' \
-  | CYT_LAUNCH_AGENT=cursor cyt-client
+echo '{"hook_event_name":"preToolUse","conversation_id":"test","tool_name":"mcp__cyt-mcp-usr__filesystem_write_file","tool_input":{"path":"/tmp/x"},"workspace_roots":["/path/to/project"]}' \
+  | CYT_LAUNCH_AGENT=cursor cyt-client --debug
 ```
 
-Enable debug logging: `CYT_HOOK_DEBUG=1`.
+PowerShell:
+
+```powershell
+$env:CYT_LAUNCH_AGENT = "cursor"
+'{"hook_event_name":"preToolUse","conversation_id":"test","tool_name":"mcp__cyt-mcp-usr__filesystem_write_file","tool_input":{"path":"C:/temp/x"},"workspace_roots":["C:/path/to/project"]}' |
+  cyt-client --debug
+```
+
+`--debug` asks the hook server for extra diagnostics. `CYT_HOOK_DEBUG=1` in the hook's environment
+does the same (it is an alias of `--debug`).
 
 ---
 
