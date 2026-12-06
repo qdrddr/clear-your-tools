@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 import shutil
 import stat
@@ -205,6 +206,41 @@ def proxy_cli_impl_script_path() -> Path:
     return proxy_cli_script_path().with_name("cli_impl.py")
 
 
+_CYT_CONSOLE_SCRIPT_NAMES = frozenset({"cyt", "cyt-mcp", "cyt-client"})
+
+
+def _same_path(left: Path, right: Path) -> bool:
+    return os.path.normcase(str(left)) == os.path.normcase(str(right))
+
+
+def _invoked_via_repo_venv_console_script(invoked: Path) -> bool:
+    """True for ``uv run --directory <repo> cyt ...``.
+
+    That runs the repo venv's console script (``.venv/Scripts/cyt.exe`` or ``.venv/bin/cyt``)
+    rather than ``app.py``, so it must count as dev too. Otherwise setup writes the packaged
+    ``~/.local/bin`` executables into ``mcp.json`` and hook wrappers.
+    """
+    name = invoked.name.casefold()
+    for suffix in (".exe", "-script.py"):
+        name = name.removesuffix(suffix)
+    if name not in _CYT_CONSOLE_SCRIPT_NAMES:
+        return False
+    repo_root = repo_root_from_cyt_cli_script()
+    if repo_root is None:
+        return False
+    try:
+        venv_root = Path(sys.prefix).resolve()
+    except (OSError, ValueError):
+        return False
+    # The script must live in this interpreter's venv, and that venv inside the repo that
+    # provides the imported ``cyt`` package (editable install), not a ``uv tool`` install.
+    if not _same_path(invoked.parent.parent, venv_root):
+        return False
+    return os.path.normcase(str(venv_root)).startswith(
+        os.path.normcase(str(repo_root.resolve())) + os.sep,
+    )
+
+
 def invoked_via_cyt_cli_script() -> bool:
     """Return True when the process was started via a repo dev CLI script."""
     if not sys.argv:
@@ -213,11 +249,13 @@ def invoked_via_cyt_cli_script() -> bool:
         invoked = Path(sys.argv[0]).resolve()
     except (OSError, ValueError):
         return False
-    return invoked in {
+    if invoked in {
         cyt_cli_script_path(),
         proxy_cli_script_path(),
         proxy_cli_impl_script_path(),
-    }
+    }:
+        return True
+    return _invoked_via_repo_venv_console_script(invoked)
 
 
 def invoked_via_proxy_cli_script() -> bool:

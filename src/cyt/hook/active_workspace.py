@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
@@ -13,6 +14,7 @@ from cyt.platform.atomic import atomic_write_text
 _ACTIVE_WORKSPACE_DIR = Path("~/.config/cyt/cache/active-workspaces").expanduser()
 _ACTIVE_WORKSPACE_FILE = _ACTIVE_WORKSPACE_DIR / "by-agent.json"
 _lock = threading.RLock()
+logger = logging.getLogger(__name__)
 
 
 def _normalize_agent(raw: object) -> str:
@@ -63,7 +65,12 @@ def touch_active_workspace(
     *,
     seen_ms: int | None = None,
 ) -> None:
-    """Record *workspace_root* as recently active for *agent*."""
+    """Record *workspace_root* as recently active for *agent*.
+
+    Best-effort: this is a recency hint shared by every cyt-mcp / hook / tiers process, so a
+    write that still loses the Windows rename race after retries must not crash the caller
+    (e.g. abort cyt-mcp startup).
+    """
     normalized = _normalize_workspace_path(workspace_root)
     if normalized is None:
         return
@@ -74,7 +81,10 @@ def touch_active_workspace(
         rows = dict(payload.get(agent_key, {}))
         rows[normalized] = now_ms
         payload[agent_key] = rows
-        _write_payload(payload)
+        try:
+            _write_payload(payload)
+        except OSError as exc:
+            logger.warning("Could not update %s: %s", _ACTIVE_WORKSPACE_FILE, exc)
 
 
 def list_active_workspaces(agent: str) -> list[dict[str, Any]]:

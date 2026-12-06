@@ -207,6 +207,24 @@ def test_touch_active_workspace_persists_recent_paths(
     assert rows == [{"root_path": str(repo.resolve()), "last_seen_ms": 123}]
 
 
+def test_touch_active_workspace_survives_locked_registry(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """A Windows rename race on by-agent.json must not crash cyt-mcp startup."""
+    registry_path = tmp_path / "active-workspaces" / "by-agent.json"
+    monkeypatch.setattr("cyt.hook.active_workspace._ACTIVE_WORKSPACE_FILE", registry_path)
+
+    def _locked(_payload: object) -> None:
+        raise PermissionError(5, "Access is denied")
+
+    monkeypatch.setattr("cyt.hook.active_workspace._write_payload", _locked)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    touch_active_workspace("cursor", repo, seen_ms=123)
+
+
 def test_resolve_consumer_project_root_delegates_to_workspace_resolution(
     tmp_path: Path,
     monkeypatch: MonkeyPatch,

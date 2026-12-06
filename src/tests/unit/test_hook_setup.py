@@ -379,6 +379,77 @@ def test_detect_hook_cli_invocation_uses_installed_mode_for_cyt_entrypoint(
     assert invocation.repo_root is None
 
 
+def _patch_console_script_invocation(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    repo_root: Path,
+    venv_root: Path,
+    script_name: str,
+) -> None:
+    scripts_dir = venv_root / ("Scripts" if sys.platform == "win32" else "bin")
+    scripts_dir.mkdir(parents=True)
+    monkeypatch.setattr(
+        "cyt.hook.cli_invocation.repo_root_from_cyt_cli_script",
+        lambda: repo_root,
+    )
+    monkeypatch.setattr("sys.prefix", str(venv_root))
+    monkeypatch.setattr("sys.argv", [str(scripts_dir / script_name), "hook", "cursor"])
+
+
+@pytest.mark.parametrize("script_name", ["cyt", "cyt.exe", "cyt-mcp", "cyt-client"])
+def test_detect_hook_cli_invocation_dev_for_uv_run_directory_console_script(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script_name: str,
+) -> None:
+    """``uv run --directory <repo> cyt`` runs <repo>/.venv's console script, not app.py."""
+    repo_root = (tmp_path / "clear-your-tools").resolve()
+    _patch_console_script_invocation(
+        monkeypatch,
+        repo_root=repo_root,
+        venv_root=repo_root / ".venv",
+        script_name=script_name,
+    )
+
+    invocation = detect_hook_cli_invocation()
+
+    assert invocation.is_dev is True
+    assert invocation.repo_root == repo_root
+
+
+def test_detect_hook_cli_invocation_installed_for_console_script_outside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A ``uv tool`` venv outside the repo stays installed mode."""
+    repo_root = (tmp_path / "clear-your-tools").resolve()
+    repo_root.mkdir()
+    _patch_console_script_invocation(
+        monkeypatch,
+        repo_root=repo_root,
+        venv_root=(tmp_path / "uv-tools" / "clear-your-tools").resolve(),
+        script_name="cyt",
+    )
+
+    assert detect_hook_cli_invocation().is_dev is False
+
+
+def test_detect_hook_cli_invocation_installed_for_other_script_in_repo_venv(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """pytest / other tools run from the repo venv are not the dev CLI."""
+    repo_root = (tmp_path / "clear-your-tools").resolve()
+    _patch_console_script_invocation(
+        monkeypatch,
+        repo_root=repo_root,
+        venv_root=repo_root / ".venv",
+        script_name="pytest",
+    )
+
+    assert detect_hook_cli_invocation().is_dev is False
+
+
 def test_dev_hook_commands_use_uv_run_with_detected_repo_root() -> None:
     repo_root = Path("/tmp/clear-your-tools")
     invocation = HookCliInvocation(mode="dev", repo_root=repo_root)
