@@ -1,4 +1,4 @@
-# Stop Drowning Your Cursor Agent in MCP Noise
+# Stop Drowning Your Cursor/Grok Build Agent in MCP Noise
 
 Are you manually toggling MCP tools on and off? Typing *"use the XYZ tool"* to force skipping irrelevant
 tools?
@@ -59,7 +59,7 @@ Install [UV](https://docs.astral.sh/uv/getting-started/installation/), then:
 
 ```bash
 uv tool install 'clear-your-tools[cyt-mcp]'
-cyt hook cursor
+cyt hook grok-build
 ```
 
 The wizard migrates backend MCP servers into two layers:
@@ -85,7 +85,7 @@ tool names) under **Settings → Tools & MCP → allowlist** to avoid per-call a
 ```bash
 uv tool install 'clear-your-tools[all]'
 npm install -g @apify/mcpc
-cyt hook cursor
+cyt hook grok-build
 ```
 
 mcpc signs in to OAuth servers itself. For a session that needs sign-in (or whose token expired), run
@@ -118,12 +118,12 @@ on the fly:
 ```bash
 mcpc connect https://mcp.skillsovermcp.com/mcp/upstash/context7 @context7-skill
 cyt hook daemon restart
-cyt hook cursor
+cyt hook grok-build
 ```
 
 ## Dual-scope MCP (Global User + workspace)
 
-One `cyt hook cursor` run from a repo configures **two** cyt-mcp servers in Cursor:
+One `cyt hook grok-build` run from a repo configures **two** cyt-mcp servers in Cursor:
 
 | Layer | Agent MCP file | Server defs | CYT config | MCP config |
 | --- | --- | --- | --- | --- |
@@ -140,7 +140,7 @@ Hooks stay **global only** (`~/.cursor/hooks.json`). Workspace behavior uses hoo
 Remove workspace artifacts only:
 
 ```bash
-cyt hook cursor --uninstall-workspace
+cyt hook grok-build --uninstall-workspace
 ```
 
 Committing `.agents/cyt/` is optional (the wizard does not edit `.gitignore`).
@@ -304,5 +304,5 @@ MCPC workaround.
 
 ```bash
 uv tool install 'clear-your-tools[all]'
-cyt hook cursor
+cyt hook grok-build
 ```

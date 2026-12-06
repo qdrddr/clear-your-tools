@@ -36,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 LOCAL_SERVE_HOST = "127.0.0.1"
 _STATS_SUBCOMMANDS = ("totals", "summary", "events")
+# Alternate names for `cyt hook <agent>` subcommands -> canonical subcommand.
+_HOOK_COMMAND_ALIASES: dict[str, str] = {"grok-build": "cursor"}
 
 
 def _add_stats_common_args(parser: argparse.ArgumentParser) -> None:
@@ -464,6 +466,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     hook_cursor = hook_sub.add_parser(
         "cursor",
+        aliases=list(_HOOK_COMMAND_ALIASES),
         help="Install CYT hooks into ~/.cursor/hooks.json",
         parents=[hook_uninstall_parent],
     )
@@ -810,6 +813,13 @@ def _run_proxy_command(args: argparse.Namespace) -> None:
     )
 
 
+def _normalize_hook_command_alias(args: argparse.Namespace) -> None:
+    """argparse stores the alias as typed; map it back to the canonical subcommand."""
+    hook_cmd = getattr(args, "hook_command", None)
+    if isinstance(hook_cmd, str) and hook_cmd in _HOOK_COMMAND_ALIASES:
+        args.hook_command = _HOOK_COMMAND_ALIASES[hook_cmd]
+
+
 def _hook_invokes_handler(args: argparse.Namespace) -> bool:
     return bool(
         getattr(args, "prompt", None) is not None or getattr(args, "test", False),
@@ -903,6 +913,7 @@ def _run_hook_setup_command(args: argparse.Namespace) -> None:
 
 
 def _run_hook_command(args: argparse.Namespace) -> None:
+    _normalize_hook_command_alias(args)
     if getattr(args, "uninstall", False) or getattr(args, "uninstall_workspace", False):
         _run_hook_uninstall_command(args)
         return

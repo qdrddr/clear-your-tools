@@ -57,7 +57,7 @@ Your AI agent sees only the tools relevant to the current user task and intent.
       </td>
       <td align="center" width="240">
         <img src="assets/cursor.png" width="60" alt="Cursor"/><br/>
-        <b>Cursor</b>
+        <b>Cursor/Grok Build</b>
       </td>
     </tr>
   </table>
@@ -67,7 +67,7 @@ Your AI agent sees only the tools relevant to the current user task and intent.
 
 **Clear Your Tools** is a reverse proxy for coding agents such as
 [Claude Code](https://github.com/anthropics/claude-code), [Codex CLI](https://github.com/asadani/tool-attention/tree/main/examples/agents),
-and [Cursor](https://cursor.com).
+and [Cursor/Grok Build](https://cursor.com).
 
 **The problem:**
 
@@ -331,9 +331,9 @@ If you prefer, you can use agent hooks instead; that path is separate from the p
 cyt hook all
 ```
 
-### Cursor
+### Cursor/Grok Build
 
-Cursor has no reverse proxy — use hooks with MCPC instead. See [CURSOR-HOOK.md](CURSOR-HOOK.md).
+Cursor/Grok Build has no reverse proxy — use hooks with MCPC instead. See [CURSOR-HOOK.md](CURSOR-HOOK.md).
 Remote MCP servers that need OAuth sign-in work behind cyt-mcp (`cyt-mcp auth login <server>`); with
 the legacy mcpc source run `mcpc login <server-url>` and then `mcpc @<session> restart`. See
 [Remote MCP servers that need sign-in](CONFIG.md#remote-mcp-servers-that-need-sign-in).
@@ -343,7 +343,7 @@ the legacy mcpc source run `mcpc login <server-url>` and then `mcpc @<session> r
 To block invented or invalid MCP tool calls without prompt injection, use the `preToolUse` gate:
 
 ```bash
-cyt hook cursor --prevent-hallucinations
+cyt hook grok-build --prevent-hallucinations
 ```
 
 See [TOOL-HALLUCINATION-GATE.md](TOOL-HALLUCINATION-GATE.md) for setup and behavior.
