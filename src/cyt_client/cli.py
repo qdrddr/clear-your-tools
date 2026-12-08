@@ -12,7 +12,11 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from cyt_client.agent import infer_harness_agent, looks_like_cursor_payload
+from cyt_client.agent import (
+    CLAUDE_PROJECT_DIR_ENV,
+    infer_harness_agent,
+    looks_like_cursor_payload,
+)
 from cyt_client.compat import ensure_utf8_stdio
 from cyt_client.config import inject_via_for_agent, verify_only_mode
 from cyt_client.cursor import (
@@ -31,6 +35,7 @@ from cyt_client.port import (
     resolve_hook_url,
 )
 from cyt_client.rules_file import (
+    PRIMARY_PINNED_KEY,
     delete_cursor_rules_file,
     extract_additional_context,
     extract_cyt_agent,
@@ -44,11 +49,11 @@ from cyt_client.rules_file import (
     is_valid_workspace_root,
     read_prior_rules_injection_for_hook,
     reset_cursor_rules_file_to_placeholder,
+    rules_workspace_from_payload,
     set_rules_file_rel_path,
     should_preserve_rules_injection_on_lifecycle,
     sync_cursor_rules_file,
     workspace_path_string,
-    workspace_root_from_payload,
 )
 from cyt_client.session_capture import (
     is_post_tool_capture_event,
@@ -148,6 +153,45 @@ def _parse_payload(raw: bytes) -> dict | None:
     return payload
 
 
+def _claude_project_dir() -> str | None:
+    """``CLAUDE_PROJECT_DIR`` when it is an absolute existing directory (not a template)."""
+    raw = os.environ.get(CLAUDE_PROJECT_DIR_ENV, "").strip()
+    if not raw or (raw.startswith("${") and raw.endswith("}")):
+        return None
+    path = Path(raw)
+    try:
+        if not path.is_absolute() or not path.is_dir():
+            return None
+    except OSError:
+        return None
+    return raw
+
+
+def _apply_claude_project_dir(raw: bytes, payload: dict | None) -> bytes:
+    """Claude Code: pin the project dir as the primary workspace root.
+
+    Claude's hook ``cwd`` follows the agent's ``cd``; ``CLAUDE_PROJECT_DIR`` is the
+    folder the session was opened in. When the payload carries no ``workspace_roots``,
+    add it so the primary root stays the project while ``cwd`` remains an extra root.
+    Runs once, where stdin is read (the daemon's env is not per-session). Returns the
+    bytes to forward (re-serialized only when the payload changed).
+    """
+    if payload is None:
+        return raw
+    nested = payload.get("payload")
+    layers = [payload, nested] if isinstance(nested, dict) else [payload]
+    if any(layer.get("workspace_roots") for layer in layers):
+        return raw
+    if _effective_agent(payload) != "claude":
+        return raw
+    project_dir = _claude_project_dir()
+    if project_dir is None:
+        return raw
+    payload["workspace_roots"] = [project_dir]
+    payload[PRIMARY_PINNED_KEY] = True
+    return json.dumps(payload).encode()
+
+
 def _write_hook_stdout(body: bytes, *, cursor_output: bool) -> None:
     agent_body = hook_stdout_bytes_for_agent(body)
     if cursor_output:
@@ -179,7 +223,8 @@ def _emit_cursor_hook_stdout(body: bytes) -> None:
 
 
 def _workspace_for_cursor_hook(payload: dict) -> Path | None:
-    workspace = workspace_root_from_payload(payload)
+    """Folder holding the Cursor rules file (a folder Cursor actually opened)."""
+    workspace = rules_workspace_from_payload(payload)
     if workspace is None:
         return None
     if not is_valid_workspace_root(workspace):
@@ -320,9 +365,16 @@ def _persist_session_log_response(payload: dict, body: bytes) -> None:
         _verbose_log(f"cyt-client: failed to append session log: {exc}")
 
 
+def _rules_lifecycle_applies(payload: dict) -> bool:
+    """Rules-file lifecycle writes (and ``.gitignore`` edits) are Cursor-only."""
+    return _effective_agent(payload) == "cursor"
+
+
 def _sync_cursor_rules_for_lifecycle(payload: dict) -> None:
     """Verify-only: remove rules file. Otherwise: reset to session placeholder."""
-    workspace = workspace_root_from_payload(payload)
+    if not _rules_lifecycle_applies(payload):
+        return
+    workspace = rules_workspace_from_payload(payload)
     if workspace is None or not is_valid_workspace_root(workspace):
         return
     if _verify_only_for_agent(payload):
@@ -342,8 +394,12 @@ def _handle_pre_compact(payload: dict, *, cursor_output: bool) -> None:
         persist_compaction_to_session_log(payload)
     except OSError as exc:
         _verbose_log(f"cyt-client: failed to persist compaction: {exc}")
-    workspace = workspace_root_from_payload(payload)
-    if workspace is not None and is_valid_workspace_root(workspace):
+    workspace = rules_workspace_from_payload(payload)
+    if (
+        _rules_lifecycle_applies(payload)
+        and workspace is not None
+        and is_valid_workspace_root(workspace)
+    ):
         reset_cursor_rules_file_to_placeholder(workspace)
     if cursor_output:
         _emit_cursor_continue()
@@ -799,6 +855,7 @@ def main(argv: list[str] | None = None) -> None:
     try:
         raw = sys.stdin.buffer.read()
         payload = _parse_payload(raw)
+        raw = _apply_claude_project_dir(raw, payload)
         cursor_output = payload is not None and is_cursor_hook_payload(payload)
         if hook_skip_enabled(payload):
             _verbose_log("cyt-client: skip.txt present; hook disabled")

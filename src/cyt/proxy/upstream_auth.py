@@ -74,10 +74,11 @@ def prepare_forward_headers(
     config: dict[str, Any] | None,
     endpoint_name: str,
 ) -> dict[str, str]:
-    """Filter hop-by-hop headers and ensure upstream auth for non-canonical routes."""
+    """Filter hop-by-hop and local ``x-cyt-*`` headers; ensure upstream auth for non-canonical routes."""
     from cyt.proxy.transport import filter_headers
+    from cyt.proxy.workspace_headers import strip_cyt_headers
 
-    forward = filter_headers(dict(headers))
+    forward = strip_cyt_headers(filter_headers(dict(headers)))
     if config is None:
         return forward
 

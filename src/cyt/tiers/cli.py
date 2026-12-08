@@ -327,7 +327,7 @@ def run_tiers_status(args: argparse.Namespace) -> int:
     from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
 
     config, _workspace = resolve_hook_request_config(
-        {"workspace_root": str(project_root)},
+        {"cwd": str(project_root)},
         status_agent,
         base_config=config,
     )

@@ -328,15 +328,17 @@ def _gated_injection_for_preview(
 def config_for_inject_preview(workspace: Path) -> dict[str, Any]:
     """Resolve hook config the same way the daemon does for a workspace root."""
     from cyt.config import load_config
-    from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
+    from cyt.hook.workspace_config import apply_hook_workspace, set_hook_workspace_in_config
 
     payload = {"cwd": str(workspace)}
-    config, resolved_workspace = resolve_hook_request_config(
+    config, resolved_workspace = apply_hook_workspace(
         payload,
         "cursor",
         base_config=load_config(),
     )
-    return set_hook_workspace_in_config(config, resolved_workspace or workspace)
+    if resolved_workspace is None:
+        config = set_hook_workspace_in_config(config, workspace)
+    return config
 
 
 def _preview_prune_meta(result: PruneResult) -> dict[str, Any]:

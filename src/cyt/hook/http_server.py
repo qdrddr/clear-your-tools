@@ -281,14 +281,13 @@ def _tool_examples_record_sync(
         workspace = Path(os.path.expanduser(workspace_raw.strip()))
 
     config: dict[str, Any] = base_config or load_config()
-    from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
+    from cyt.hook.workspace_config import apply_hook_workspace, set_hook_workspace_in_config
 
     if workspace is not None:
         config = set_hook_workspace_in_config(config, workspace)
     else:
         agent = str(payload.get("agent") or "cursor")
-        config, workspace = resolve_hook_request_config(payload, agent, base_config=config)
-        config = set_hook_workspace_in_config(config, workspace)
+        config, workspace = apply_hook_workspace(payload, agent, base_config=config)
 
     from cyt.tiers.config import resolve_tier_project
     from cyt.tool_examples.config import examples_active
@@ -358,15 +357,14 @@ def _resolve_tier_feedback_context(
     if isinstance(workspace_raw, str) and workspace_raw.strip():
         workspace = Path(os.path.expanduser(workspace_raw.strip()))
 
-    from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
+    from cyt.hook.workspace_config import apply_hook_workspace, set_hook_workspace_in_config
 
     config = base_config
     if workspace is not None:
         config = set_hook_workspace_in_config(config, workspace)
     else:
         agent = str(payload.get("agent") or "cursor")
-        config, workspace = resolve_hook_request_config(payload, agent, base_config=config)
-        config = set_hook_workspace_in_config(config, workspace)
+        config, workspace = apply_hook_workspace(payload, agent, base_config=config)
     return config, workspace
 
 
@@ -563,17 +561,16 @@ async def hook_connect(request: Request) -> Response:
     )
     debug = _hook_debug_enabled(request)
 
-    from cyt.hook.workspace_config import resolve_hook_request_config, set_hook_workspace_in_config
+    from cyt.hook.workspace_config import apply_hook_workspace
     from cyt.skills.cli import resolve_effective_hook_agent
 
     agent = resolve_effective_hook_agent(payload) or "cursor"
     spawn_config = getattr(request.app.state, "cyt_config", None)
-    config, workspace = resolve_hook_request_config(
+    config, _workspace = apply_hook_workspace(
         payload,
         agent,
         base_config=spawn_config or config,
     )
-    config = set_hook_workspace_in_config(config, workspace)
 
     if verify_only_mode(config) and inject_via_for_agent(config, agent) == "hook":
         return await _hook_connect_verify_only(payload, config, agent=agent)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 from typing import Any
 
@@ -86,11 +87,32 @@ def _load_global_config_for_permissions(
     from cyt.migrations.migrate import maybe_migrate_config_file
 
     config_path = resolve_config_path(path or DEFAULT_USER_CONFIG_PATH)
+    signature = _file_signature(config_path)
+    cached = _global_permissions_cache.get(str(config_path))
+    if signature is not None and cached is not None and cached[0] == signature:
+        # Hot path (per hook / proxy request): unchanged file, skip migrate + YAML parse.
+        return copy.deepcopy(cached[1])
     if not config_path.is_file():
         load_config(config_path)
     elif config_path.is_file():
         maybe_migrate_config_file(config_path, scope="user")
-    return _load_yaml_dict(config_path)
+    loaded = _load_yaml_dict(config_path)
+    # Re-stat after a possible migration rewrite so the cache matches the parsed bytes.
+    signature = _file_signature(config_path)
+    if signature is not None:
+        _global_permissions_cache[str(config_path)] = (signature, copy.deepcopy(loaded))
+    return loaded
+
+
+_global_permissions_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+
+
+def _file_signature(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
 
 
 def load_workspace_all_agents_config_overlay(
@@ -267,6 +289,23 @@ def effective_mcp_permissions_global_only(
         _agent_mcp_permissions(global_cfg, resolved_agent).allow,
     )
     return McpPermissions(deny=deny, allow=allow)
+
+
+def global_layer_deny_lists(
+    global_cfg: dict[str, Any],
+    agent: str,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """``(mcp_deny, skills_deny)`` from the global (+ per-agent) layers only, no workspace."""
+    from cyt.permissions.paths import is_all_agents, normalize_agent
+
+    raw_agent = (agent or "all").strip().lower() or "all"
+    mcp_layers = [_mcp_permissions_from_config(global_cfg).deny]
+    skills_layers = [_skills_permissions_from_config(global_cfg).deny]
+    if not is_all_agents(raw_agent):
+        resolved_agent = normalize_agent(raw_agent)
+        mcp_layers.append(_agent_mcp_permissions(global_cfg, resolved_agent).deny)
+        skills_layers.append(_agent_skills_permissions(global_cfg, resolved_agent).deny)
+    return _union_string_lists(*mcp_layers), _union_string_lists(*skills_layers)
 
 
 def effective_permissions(

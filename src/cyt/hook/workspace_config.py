@@ -17,11 +17,12 @@ from cyt.config import (
     tools_hook_sources,
 )
 from cyt.hook.install_scope import CytInstallScope, HookAgentName
-from cyt_client.rules_file import workspace_root_from_payload
+from cyt_client.rules_file import workspace_root_from_payload, workspace_roots_from_payload
 
 logger = logging.getLogger(__name__)
 
 HOOK_WORKSPACE_CONFIG_KEY = "_cyt_hook_workspace_root"
+HOOK_WORKSPACE_ROOTS_CONFIG_KEY = "_cyt_hook_workspace_roots"
 
 # ``.agents/cyt/config/config.yaml`` ships with the repository, so by default it may
 # tune behaviour but must not choose hosts, executables, credential variables or
@@ -203,71 +204,294 @@ def filter_workspace_overlay(
     return filtered
 
 
+def _hook_agent_name(agent: str) -> HookAgentName:
+    normalized = (agent or "cursor").strip().lower()
+    if normalized not in {"cursor", "claude", "codex"}:
+        normalized = "cursor"
+    return normalized  # type: ignore[return-value]
+
+
+def _workspace_overlay_for_root(
+    workspace: Path,
+    agent_name: HookAgentName,
+    global_config: dict[str, Any],
+    *,
+    primary: bool = True,
+) -> dict[str, Any]:
+    """Filtered ``.agents/cyt/config/config.yaml`` overlay for one workspace root.
+
+    Only the *primary* root's config is migrated in place (legacy path promotion and
+    schema migration). Secondary roots are read-only: their config file (canonical,
+    else a legacy path as-is) is loaded without touching disk.
+    """
+    scope = CytInstallScope(workspace_root=workspace)
+    workspace_config_path = scope.resolve_workspace_cyt_config_path(agent_name)
+    if workspace_config_path is None or not workspace_config_path.is_file():
+        return {}
+
+    if primary:
+        from cyt.migrations.migrate import maybe_migrate_config_file
+        from cyt.migrations.workspace_paths import ensure_canonical_workspace_config
+
+        ensure_canonical_workspace_config(scope)
+        resolved_path = scope.resolve_workspace_cyt_config_path(agent_name)
+        if resolved_path is None or not resolved_path.is_file():
+            return {}
+        maybe_migrate_config_file(resolved_path, scope="workspace")
+    else:
+        resolved_path = workspace_config_path
+    return filter_workspace_overlay(
+        _load_yaml_dict(resolved_path),
+        global_config,
+        workspace=workspace,
+    )
+
+
+def _collect_permission_deny_lists(
+    node: object,
+    path: tuple[str, ...],
+    out: dict[tuple[str, ...], list[Any]],
+) -> None:
+    """Record every ``…permissions.deny`` list in *node*, keyed by its key path."""
+    if not isinstance(node, dict):
+        return
+    for key, value in node.items():
+        child = (*path, str(key))
+        if key == "permissions" and isinstance(value, dict):
+            deny = value.get("deny")
+            if isinstance(deny, list):
+                out.setdefault((*child, "deny"), []).extend(deny)
+        _collect_permission_deny_lists(value, child, out)
+
+
+def _dedupe_deny_entries(entries: list[Any]) -> list[Any]:
+    merged: list[Any] = []
+    seen: set[str] = set()
+    for item in entries:
+        key = repr(item) if isinstance(item, (dict, list)) else str(item).strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        merged.append(item)
+    return merged
+
+
+def _set_at_path(config: dict[str, Any], path: tuple[str, ...], value: list[Any]) -> None:
+    node: object = config
+    for key in path[:-1]:
+        if not isinstance(node, dict):
+            return
+        child = node.get(key)
+        if child is None:
+            child = {}
+            node[key] = child
+        node = child
+    if isinstance(node, dict):
+        node[path[-1]] = value
+
+
+def _collect_permission_allow_paths(
+    node: object,
+    path: tuple[str, ...],
+    out: set[tuple[str, ...]],
+) -> None:
+    if not isinstance(node, dict):
+        return
+    for key, value in node.items():
+        child = (*path, str(key))
+        if key == "permissions" and isinstance(value, dict) and "allow" in value:
+            out.add((*child, "allow"))
+        _collect_permission_allow_paths(value, child, out)
+
+
+def _value_at_path(config: object, path: tuple[str, ...]) -> tuple[bool, Any]:
+    node = config
+    for key in path:
+        if not isinstance(node, dict) or key not in node:
+            return False, None
+        node = node[key]
+    return True, node
+
+
+def _restrict_allow_lists_to_primary(
+    merged: dict[str, Any],
+    global_config: dict[str, Any],
+    primary_overlay: dict[str, Any],
+) -> None:
+    """``permissions.allow`` comes from the primary root, else global; never a secondary."""
+    import copy
+
+    paths: set[tuple[str, ...]] = set()
+    _collect_permission_allow_paths(merged, (), paths)
+    for path in paths:
+        for source in (primary_overlay, global_config):
+            found, value = _value_at_path(source, path)
+            if found:
+                _set_at_path(merged, path, copy.deepcopy(value))
+                break
+        else:
+            found, parent = _value_at_path(merged, path[:-1])
+            if found and isinstance(parent, dict):
+                parent.pop(path[-1], None)
+
+
+def merge_multi_root_config(
+    global_config: dict[str, Any],
+    overlays: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Merge per-root overlays (primary first) over *global_config*.
+
+    Earlier roots win conflicting keys (the primary is applied last). Every
+    ``permissions.deny`` list, at any depth, is the union across global + all
+    roots so no root can drop another root's denial; ``permissions.allow`` lists
+    come only from the primary root (else global), so a secondary root can never
+    widen access.
+    """
+    present = [overlay for overlay in overlays if overlay]
+    if not present:
+        return global_config
+    merged = global_config
+    for overlay in reversed(present):
+        merged = deep_merge(merged, overlay)
+    deny_lists: dict[tuple[str, ...], list[Any]] = {}
+    for layer in (global_config, *present):
+        _collect_permission_deny_lists(layer, (), deny_lists)
+    for path, entries in deny_lists.items():
+        _set_at_path(merged, path, _dedupe_deny_entries(entries))
+    _restrict_allow_lists_to_primary(merged, global_config, overlays[0] if overlays else {})
+    return merged
+
+
 def resolve_hook_request_config(
     payload: dict[str, Any],
     agent: str,
     *,
     base_config: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path | None]:
-    """Deep-merge global CYT config + ``.agents/cyt/config/config.yaml`` when workspace present.
+    """Deep-merge global CYT config + each root's ``.agents/cyt/config/config.yaml``.
 
-    The workspace overlay is passed through :func:`filter_workspace_overlay` first.
+    Roots come from :func:`workspace_roots_from_payload` (primary first). Each
+    overlay is passed through :func:`filter_workspace_overlay` with its own trust,
+    then merged by :func:`merge_multi_root_config`. Returns the primary root.
     """
-    workspace = workspace_root_from_payload(payload)
+    config, roots = resolve_hook_request_config_roots(
+        payload,
+        agent,
+        base_config=base_config,
+    )
+    return config, roots[0] if roots else None
+
+
+def resolve_hook_request_config_roots(
+    payload: dict[str, Any],
+    agent: str,
+    *,
+    base_config: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], list[Path]]:
+    """Like :func:`resolve_hook_request_config` but returns every workspace root."""
+    roots = workspace_roots_from_payload(payload)
+    if not roots:
+        primary = workspace_root_from_payload(payload)
+        roots = [primary] if primary is not None else []
     global_config = (
         base_config if base_config is not None else load_config(DEFAULT_USER_CONFIG_PATH)
     )
-    if workspace is None:
-        return global_config, None
+    if not roots:
+        return global_config, []
 
-    scope = CytInstallScope(workspace_root=workspace)
-    agent_name: HookAgentName
-    normalized = (agent or "cursor").strip().lower()
-    if normalized not in {"cursor", "claude", "codex"}:
-        normalized = "cursor"
-    agent_name = normalized  # type: ignore[assignment]
+    agent_name = _hook_agent_name(agent)
+    overlays = [
+        _workspace_overlay_for_root(root, agent_name, global_config, primary=index == 0)
+        for index, root in enumerate(roots)
+    ]
+    return merge_multi_root_config(global_config, overlays), roots
 
-    workspace_config_path = scope.resolve_workspace_cyt_config_path(agent_name)
-    if workspace_config_path is None or not workspace_config_path.is_file():
-        return global_config, workspace
 
-    from cyt.migrations.migrate import maybe_migrate_config_file
-    from cyt.migrations.workspace_paths import ensure_canonical_workspace_config
+def apply_hook_workspace(
+    payload: dict[str, Any],
+    agent: str,
+    *,
+    base_config: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], Path | None]:
+    """Resolve the merged multi-root config and attach primary + roots to it.
 
-    ensure_canonical_workspace_config(scope)
-    resolved_path = scope.resolve_workspace_cyt_config_path(agent_name)
-    if resolved_path is None or not resolved_path.is_file():
-        return global_config, workspace
-    maybe_migrate_config_file(resolved_path, scope="workspace")
-    workspace_overlay = filter_workspace_overlay(
-        _load_yaml_dict(resolved_path),
-        global_config,
-        workspace=workspace,
+    *payload* only needs ``cwd`` and/or ``workspace_roots`` (proxy callers pass a
+    synthetic ``{"cwd": ..., "workspace_roots": [...]}``).
+    """
+    config, roots = resolve_hook_request_config_roots(payload, agent, base_config=base_config)
+    primary = roots[0] if roots else None
+    return set_hook_workspace_in_config(config, primary, roots=roots), primary
+
+
+def _absolute_root_text(root: Path) -> str | None:
+    from cyt.hook.workspace_resolution import (
+        WorkspacePathNotAbsoluteError,
+        resolve_absolute_workspace_path,
     )
-    if not workspace_overlay:
-        return global_config, workspace
 
-    merged = deep_merge(global_config, workspace_overlay)
-    return merged, workspace
+    try:
+        return str(resolve_absolute_workspace_path(root, label="hook workspace"))
+    except WorkspacePathNotAbsoluteError:
+        return None
 
 
 def set_hook_workspace_in_config(
     config: dict[str, Any],
     workspace: Path | None,
+    roots: list[Path] | None = None,
 ) -> dict[str, Any]:
-    """Attach hook workspace root for cyt-mcp registry merge lookups."""
+    """Attach hook workspace root (and all roots, primary first) to a config copy."""
     import copy
 
     merged = copy.deepcopy(config)
     if workspace is None:
         merged.pop(HOOK_WORKSPACE_CONFIG_KEY, None)
+        merged.pop(HOOK_WORKSPACE_ROOTS_CONFIG_KEY, None)
         return merged
     from cyt.hook.workspace_resolution import resolve_absolute_workspace_path
 
-    merged[HOOK_WORKSPACE_CONFIG_KEY] = str(
-        resolve_absolute_workspace_path(workspace, label="hook workspace"),
-    )
+    primary = str(resolve_absolute_workspace_path(workspace, label="hook workspace"))
+    merged[HOOK_WORKSPACE_CONFIG_KEY] = primary
+    texts = [primary]
+    seen = {os.path.normcase(primary)}
+    for root in roots or []:
+        text = _absolute_root_text(root)
+        if text is None or os.path.normcase(text) in seen:
+            continue
+        seen.add(os.path.normcase(text))
+        texts.append(text)
+    merged[HOOK_WORKSPACE_ROOTS_CONFIG_KEY] = texts
     return merged
+
+
+def hook_workspace_roots_from_config(config: dict[str, Any] | None) -> list[Path]:
+    """All hook workspace roots (primary first); ``[primary]`` or ``[]`` when unset."""
+    primary = hook_workspace_from_config(config)
+    if primary is None:
+        return []
+    roots = [primary]
+    raw = config.get(HOOK_WORKSPACE_ROOTS_CONFIG_KEY) if config else None
+    if not isinstance(raw, list):
+        return roots
+    from cyt.hook.workspace_resolution import (
+        WorkspacePathNotAbsoluteError,
+        require_absolute_workspace_dir,
+    )
+
+    seen = {os.path.normcase(str(primary))}
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            path = require_absolute_workspace_dir(item.strip(), label="hook workspace")
+        except (WorkspacePathNotAbsoluteError, ValueError, OSError):
+            continue
+        key = os.path.normcase(str(path))
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(path)
+    return roots
 
 
 def hook_workspace_from_config(config: dict[str, Any] | None) -> Path | None:

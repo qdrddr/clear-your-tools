@@ -84,7 +84,7 @@ def _discovery_config_for_layer(
 
     resolved_agent = resolve_inventory_agent(agent)
     merged, _workspace = resolve_hook_request_config(
-        {"workspace_root": str(workspace_root)},
+        {"cwd": str(workspace_root)},
         resolved_agent,
         base_config=base_config,
     )

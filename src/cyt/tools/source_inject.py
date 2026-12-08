@@ -15,6 +15,7 @@ from cyt.tools.inject import (
     _EXECUTOR_WORKSPACE_NOTE,
     _agent_tools_open_tag,
     _format_workspace_roots_block,
+    _xml_single_quoted_attr,
     format_tools_grouped_by_tier,
 )
 from cyt.tools.mcpc_inject import (
@@ -84,6 +85,67 @@ def _format_scope_tool_block(
     if not body.strip():
         return ""
     return f"<{tag}>\n{body}\n</{tag}>"
+
+
+_CYT_MCP_WS_ROOTS_KEY = "cyt_workspace_roots"
+_CYT_MCP_WS_MULTI_ROOT_NOTE = (
+    "Each workspace root runs its own cyt-mcp-ws server. Call a tool listed in a "
+    "<cyt-mcp-ws root='...'> block through the cyt-mcp-ws server of that root; a tool "
+    "listed with roots='a;b' is available from each of those roots' servers."
+)
+
+
+def _tool_owner_roots(tool: dict[str, Any]) -> tuple[str, ...]:
+    raw = tool.get(_CYT_MCP_WS_ROOTS_KEY)
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(item).strip() for item in raw if isinstance(item, str) and item.strip())
+
+
+def _group_workspace_tools_by_roots(
+    tools: list[dict[str, Any]],
+) -> list[tuple[tuple[str, ...], list[dict[str, Any]]]]:
+    """Group ws tools by owning root-set, in first-seen order (catalog keeps primary first)."""
+    groups: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+    for tool in tools:
+        groups.setdefault(_tool_owner_roots(tool), []).append(tool)
+    return list(groups.items())
+
+
+def _format_workspace_scope_blocks(
+    tools: list[dict[str, Any]],
+    *,
+    include_tool_description: bool = True,
+) -> tuple[str, bool]:
+    """``<cyt-mcp-ws>`` block(s); per root-set blocks when tools carry owner roots.
+
+    Returns the rendered text and whether per-root blocks were used. Without owner
+    roots (single-root sessions) the output is the plain single block.
+    """
+    if not any(_tool_owner_roots(tool) for tool in tools):
+        block = _format_scope_tool_block(
+            "cyt-mcp-ws",
+            tools,
+            include_tool_description=include_tool_description,
+        )
+        return block, False
+    blocks: list[str] = []
+    for roots, group in _group_workspace_tools_by_roots(tools):
+        body = format_tools_grouped_by_tier(
+            group,
+            include_tool_description=include_tool_description,
+        )
+        if not body.strip():
+            continue
+        if not roots:
+            open_tag = "<cyt-mcp-ws>"
+        elif len(roots) == 1:
+            open_tag = f"<cyt-mcp-ws root='{_xml_single_quoted_attr(roots[0])}'>"
+        else:
+            joined = _xml_single_quoted_attr(";".join(roots))
+            open_tag = f"<cyt-mcp-ws roots='{joined}'>"
+        blocks.append(f"{open_tag}\n{body}\n</cyt-mcp-ws>")
+    return "\n".join(blocks), bool(blocks)
 
 
 def format_cloudflare_source_section(
@@ -239,8 +301,7 @@ def format_cyt_mcp_source_section(
         return ""
 
     workspace_tools, user_tools = _partition_cyt_mcp_tools_by_scope(tools)
-    ws_block = _format_scope_tool_block(
-        "cyt-mcp-ws",
+    ws_block, per_root = _format_workspace_scope_blocks(
         workspace_tools,
         include_tool_description=include_tool_description,
     )
@@ -257,6 +318,8 @@ def format_cyt_mcp_source_section(
         workspace_paths=workspace_paths,
         include_workspace_note=True,
     )
+    if per_root and _CYT_MCP_WS_MULTI_ROOT_NOTE not in session_text:
+        prompt_parts.append(_CYT_MCP_WS_MULTI_ROOT_NOTE)
 
     inner_parts = [part for part in (*prompt_parts, ws_block, usr_block) if part]
     if not inner_parts:

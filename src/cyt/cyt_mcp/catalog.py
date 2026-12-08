@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import threading
 import time
 from collections.abc import Sequence
@@ -27,7 +28,7 @@ from cyt.cyt_mcp.catalog_disk import (
     scope_config_fingerprint,
     write_disk_catalog,
 )
-from cyt.hook.workspace_config import hook_workspace_from_config
+from cyt.hook.workspace_config import hook_workspace_from_config, hook_workspace_roots_from_config
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,8 @@ class _CytMcpCacheKey:
     agent: str
     slug: str
     workspace: str = ""
+    # Every hook workspace root (primary first) when the request spans several roots.
+    roots: tuple[str, ...] = ()
 
 
 @dataclass
@@ -66,6 +69,53 @@ def clear_cyt_mcp_catalog_cache() -> None:
     clear_cyt_mcp_disk_catalog_cache()
 
 
+def _comparable_workspace_text(workspace: str | Path) -> str:
+    path = Path(workspace).expanduser()
+    try:
+        text = str(path.resolve())
+    except OSError:
+        text = str(path)
+    return os.path.normcase(text)
+
+
+def _drop_catalog_states_for_workspace(
+    agent: str,
+    workspace_root: str | Path,
+    *,
+    multi_root_only: bool,
+) -> int:
+    """Drop in-memory catalog states for *workspace_root* (no refresh scheduling).
+
+    ``multi_root_only``: keep the single-root state of *workspace_root* and drop only
+    multi-root states whose roots include it. Returns the number of states dropped.
+    """
+    normalized_agent = (agent or "cursor").strip().lower() or "cursor"
+    target = _comparable_workspace_text(workspace_root)
+
+    def _matches(key: _CytMcpCacheKey) -> bool:
+        if key.agent != normalized_agent:
+            return False
+        in_roots = any(os.path.normcase(root) == target for root in key.roots)
+        if multi_root_only:
+            return len(key.roots) > 1 and in_roots
+        return os.path.normcase(key.workspace) == target or in_roots
+
+    with _catalog_lock:
+        keys_to_drop = [key for key in _catalog_states if _matches(key)]
+        for key in keys_to_drop:
+            _catalog_states.pop(key, None)
+    return len(keys_to_drop)
+
+
+def drop_multi_root_catalog_states_for_workspace(agent: str, workspace_root: str | Path) -> int:
+    """Forget cached multi-root catalogs that include *workspace_root* (after a push).
+
+    The next multi-root request rebuilds its union from the (now fresh) registry;
+    no refresh is scheduled here (the caller already hydrates the pushed workspace).
+    """
+    return _drop_catalog_states_for_workspace(agent, workspace_root, multi_root_only=True)
+
+
 def invalidate_cyt_mcp_catalog_for_workspace(
     agent: str,
     workspace_root: str | Path,
@@ -73,19 +123,7 @@ def invalidate_cyt_mcp_catalog_for_workspace(
     """Drop in-memory cyt-mcp catalog for one workspace and schedule refresh."""
     normalized_agent = (agent or "cursor").strip().lower() or "cursor"
     workspace = Path(workspace_root).expanduser()
-    try:
-        workspace_text = str(workspace.resolve())
-    except OSError:
-        workspace_text = str(workspace)
-
-    with _catalog_lock:
-        keys_to_drop = [
-            key
-            for key in _catalog_states
-            if key.agent == normalized_agent and key.workspace == workspace_text
-        ]
-        for key in keys_to_drop:
-            _catalog_states.pop(key, None)
+    _drop_catalog_states_for_workspace(normalized_agent, workspace, multi_root_only=False)
 
     from cyt.hook.workspace_config import set_hook_workspace_in_config
     from cyt.permissions.merge import merged_hook_config
@@ -128,6 +166,15 @@ def _workspace_scope_paths(agent: str, workspace_root: str) -> tuple[Path, Path]
     return workspace_aggregator_path(root, agent), defs
 
 
+def _workspace_scope_fingerprint(agent: str, workspace: str) -> str | None:
+    ws_paths = _workspace_scope_paths(agent, workspace)
+    return scope_config_fingerprint(*ws_paths) if ws_paths is not None else None
+
+
+def _hook_root_texts(config: dict[str, Any]) -> tuple[str, ...]:
+    return tuple(str(root) for root in hook_workspace_roots_from_config(config))
+
+
 def _cache_key_for_config(config: dict[str, Any]) -> _CytMcpCacheKey:
     agent = tools_hook_cyt_mcp_agent(config)
     workspace = _workspace_from_config(config)
@@ -135,17 +182,18 @@ def _cache_key_for_config(config: dict[str, Any]) -> _CytMcpCacheKey:
     global_agg, global_defs = _global_scope_paths(agent)
     global_fp = scope_config_fingerprint(global_agg, global_defs)
 
-    if workspace:
-        ws_paths = _workspace_scope_paths(agent, workspace)
-        if ws_paths is not None:
-            ws_fp = scope_config_fingerprint(*ws_paths)
-            slug = merged_hook_catalog_slug(global_fp, ws_fp)
-        else:
-            slug = global_fp
+    ws_fp = _workspace_scope_fingerprint(agent, workspace) if workspace else None
+    roots = _hook_root_texts(config) if workspace else ()
+    if len(roots) > 1:
+        # Multi-root: fold every root (and its scope fingerprint) into the slug so a
+        # multi-root request never reuses a single-root cached catalog, or vice versa.
+        parts = [f"{root}={_workspace_scope_fingerprint(agent, root) or ''}" for root in roots]
+        ws_fp = "multi-root:" + "|".join(parts)
     else:
-        slug = global_fp
+        roots = ()
+    slug = merged_hook_catalog_slug(global_fp, ws_fp) if ws_fp else global_fp
 
-    return _CytMcpCacheKey(agent=agent, slug=slug, workspace=workspace)
+    return _CytMcpCacheKey(agent=agent, slug=slug, workspace=workspace, roots=roots)
 
 
 def cyt_mcp_catalog_slug(config: dict[str, Any] | None = None) -> str:
@@ -182,6 +230,10 @@ def _apply_catalog_to_state(
         from cyt.tools.master_cache_scheduler import schedule_master_catalog_refresh
 
         schedule_master_catalog_refresh(config)
+
+
+# Multi-root only: roots whose ``cyt-mcp-ws`` exposes a workspace-scope tool.
+CYT_WORKSPACE_ROOTS_KEY = "cyt_workspace_roots"
 
 
 def _normalize_catalog_scope(raw: object) -> str | None:
@@ -279,7 +331,17 @@ def _normalize_tool(tool: dict[str, Any]) -> dict[str, Any] | None:
         normalized["server_key"] = server_key.strip()
     if isinstance(tool_name, str) and tool_name.strip():
         normalized["tool_name"] = tool_name.strip()
+    owners = _owner_roots(tool)
+    if owners:
+        normalized[CYT_WORKSPACE_ROOTS_KEY] = owners
     return normalized
+
+
+def _owner_roots(tool: dict[str, Any]) -> list[str]:
+    owners = tool.get(CYT_WORKSPACE_ROOTS_KEY)
+    if not isinstance(owners, list):
+        return []
+    return [str(item) for item in owners if isinstance(item, str) and item.strip()]
 
 
 def _cyt_mcp_tool_has_required_identity(tool: dict[str, Any]) -> bool:
@@ -382,15 +444,37 @@ def _disk_catalog_tools(cache_key: _CytMcpCacheKey) -> list[dict[str, Any]]:
     return _normalize_tools_list(tools)
 
 
+def _cache_key_roots(cache_key: _CytMcpCacheKey) -> tuple[str, ...]:
+    """Every workspace root of *cache_key* (primary first); ``()`` for user scope."""
+    if cache_key.roots:
+        return cache_key.roots
+    return (cache_key.workspace,) if cache_key.workspace else ()
+
+
 def _workspace_scope_disk_tools(cache_key: _CytMcpCacheKey) -> list[dict[str, Any]]:
-    """Load ws-scoped disk catalog (separate slug from merged hook injection cache)."""
-    if not cache_key.workspace:
+    """Ws-scoped disk catalogs of every root (primary first wins on name conflicts)."""
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for root in _cache_key_roots(cache_key):
+        for tool in _workspace_scope_disk_tools_for_root(cache_key.agent, root):
+            name = str(tool.get("name") or "").strip()
+            if name and name in seen:
+                continue
+            if name:
+                seen.add(name)
+            merged.append(tool)
+    return merged
+
+
+def _workspace_scope_disk_tools_for_root(agent: str, workspace: str) -> list[dict[str, Any]]:
+    """Load one root's ws-scoped disk catalog (separate slug from merged hook cache)."""
+    if not workspace:
         return []
-    ws = Path(cache_key.workspace).expanduser()
+    ws = Path(workspace).expanduser()
     from cyt_mcp.workspace_catalog import workspace_aggregator_path, workspace_server_defs_path
 
-    agg_path = workspace_aggregator_path(ws, cache_key.agent)
-    defs_path = workspace_server_defs_path(ws, cache_key.agent)
+    agg_path = workspace_aggregator_path(ws, agent)
+    defs_path = workspace_server_defs_path(ws, agent)
     if not agg_path.is_file() or defs_path is None or not defs_path.is_file():
         return []
     try:
@@ -539,18 +623,23 @@ def _merge_missing_user_scope_catalog_tools(
 
 
 def _configured_server_keys_for_hydration(cache_key: _CytMcpCacheKey) -> set[str]:
-    """MCP backends still declared in aggregator/server-def configs for this workspace."""
+    """MCP backends still declared in aggregator/server-def configs for every root."""
     from cyt_mcp.config import load_known_mcp_server_keys
 
-    project_root = str(cache_key.workspace or "").strip() or None
-    return {
-        str(key).strip()
-        for key in load_known_mcp_server_keys(
-            agent=cache_key.agent,
-            project_root=project_root,
+    project_roots: tuple[str | None, ...] = tuple(
+        root for root in (str(item or "").strip() for item in _cache_key_roots(cache_key)) if root
+    ) or (None,)
+    keys: set[str] = set()
+    for project_root in project_roots:
+        keys.update(
+            str(key).strip()
+            for key in load_known_mcp_server_keys(
+                agent=cache_key.agent,
+                project_root=project_root,
+            )
+            if str(key).strip()
         )
-        if str(key).strip()
-    }
+    return keys
 
 
 def _hydrate_missing_servers_from_disk(
@@ -585,15 +674,49 @@ def _hydrate_missing_servers_from_disk(
 
 def _registry_has_push(config: dict[str, Any], *, allow_stale: bool = True) -> bool:
     """True when the hook registry holds at least one tool (before identity filtering)."""
-    from cyt.hook.catalog_registry import (
-        catalog_for_hook,
-        hydrate_catalog_registry_for_read,
-    )
+    from cyt.hook.catalog_registry import hydrate_catalog_registry_for_read
 
     hydrate_catalog_registry_for_read()
+    return bool(_registry_tools_for_all_roots(config, allow_stale=allow_stale))
+
+
+def _registry_tools_for_all_roots(
+    config: dict[str, Any],
+    *,
+    allow_stale: bool = True,
+) -> list[dict[str, Any]]:
+    """Union of ``catalog_for_hook`` over every hook root; primary wins on name conflicts.
+
+    In multi-root sessions each workspace-scope tool records the roots that expose it
+    (``cyt_workspace_roots``, primary first) so injection and the tool gate can tell
+    which per-root ``cyt-mcp-ws`` server serves it. Names stay unique.
+    """
+    from cyt.hook.catalog_registry import catalog_for_hook
+
     agent = tools_hook_cyt_mcp_agent(config)
-    workspace = hook_workspace_from_config(config)
-    return bool(catalog_for_hook(agent, workspace, allow_stale=allow_stale))
+    roots = hook_workspace_roots_from_config(config)
+    if len(roots) <= 1:
+        workspace = roots[0] if roots else hook_workspace_from_config(config)
+        return catalog_for_hook(agent, workspace, allow_stale=allow_stale)
+    merged: list[dict[str, Any]] = []
+    by_name: dict[str, dict[str, Any]] = {}
+    for root in roots:
+        root_text = str(root)
+        for tool in catalog_for_hook(agent, root, allow_stale=allow_stale):
+            name = str(tool.get("name") or "").strip()
+            is_ws = _normalize_catalog_scope(tool.get("cyt_catalog_scope")) == "workspace"
+            kept = by_name.get(name) if name else None
+            if kept is not None:
+                owners = kept.get(CYT_WORKSPACE_ROOTS_KEY)
+                if is_ws and isinstance(owners, list) and root_text not in owners:
+                    owners.append(root_text)
+                continue
+            if is_ws:
+                tool = {**tool, CYT_WORKSPACE_ROOTS_KEY: [root_text]}
+            if name:
+                by_name[name] = tool
+            merged.append(tool)
+    return merged
 
 
 def _fetch_catalog_from_registry(
@@ -601,15 +724,10 @@ def _fetch_catalog_from_registry(
     *,
     allow_stale: bool = True,
 ) -> list[dict[str, Any]]:
-    from cyt.hook.catalog_registry import (
-        catalog_for_hook,
-        hydrate_catalog_registry_for_read,
-    )
+    from cyt.hook.catalog_registry import hydrate_catalog_registry_for_read
 
     hydrate_catalog_registry_for_read()
-    agent = tools_hook_cyt_mcp_agent(config)
-    workspace = hook_workspace_from_config(config)
-    tools = catalog_for_hook(agent, workspace, allow_stale=allow_stale)
+    tools = _registry_tools_for_all_roots(config, allow_stale=allow_stale)
     tools = _merge_missing_user_scope_catalog_tools(config, tools)
     tools = _enrich_tools_with_fullest_schemas(tools)
     return _normalize_tools_list(tools)

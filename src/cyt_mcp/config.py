@@ -774,13 +774,16 @@ def reload_mcp_deny(config: AggregatorConfig) -> tuple[str, ...]:
 
 
 def _effective_workspace_folder(workspace_folder: Path | None) -> Path:
+    """Explicit workspace canonicalized to its git root (matches setup/hooks); else cwd.
+
+    Relative ``--config`` paths and ``${workspaceFolder}`` resolve against this folder.
+    """
     if workspace_folder is not None:
-        try:
-            resolved = workspace_folder.expanduser().resolve()
-            if resolved.is_dir():
-                return resolved
-        except OSError:
-            pass
+        from cyt_mcp.workspace_root import canonical_workspace_root
+
+        canonical = canonical_workspace_root(workspace_folder)
+        if canonical is not None:
+            return canonical
     try:
         return Path.cwd().resolve()
     except OSError:

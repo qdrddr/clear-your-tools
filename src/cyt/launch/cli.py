@@ -312,6 +312,7 @@ def _launch_env_for_agent(
     auth_binding: AgentAuthBinding | None,
     use_proxy: bool,
     switch_provider: bool,
+    agent_args: list[str] | None = None,
 ) -> dict[str, str] | None:
     from cyt.hook.port import hook_url_for_port
 
@@ -324,6 +325,7 @@ def _launch_env_for_agent(
             auth_binding=auth_binding,
             use_proxy=use_proxy,
             switch_provider=switch_provider,
+            agent_args=agent_args,
         )
     elif agent == "codex" and (use_proxy or switch_provider) and auth_binding is not None:
         launch_env = {auth_binding.agent_env_var: auth_binding.source}
@@ -597,6 +599,7 @@ def _run_launch_session(
             auth_binding=auth_binding,
             use_proxy=use_proxy,
             switch_provider=switch_provider,
+            agent_args=agent_args,
         ),
         config=runtime.config,
         config_path=runtime.config_path,

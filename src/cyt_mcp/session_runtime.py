@@ -14,12 +14,14 @@ from urllib.parse import unquote, urlparse
 from fastmcp import FastMCP
 from mcp.server.session import ServerSession
 
+from cyt_client.agent import CLAUDE_PROJECT_DIR_ENV
 from cyt_mcp.backends import ensure_backend_servers_mounted, mounted_backend_server_names
 from cyt_mcp.catalog_build import hydrate_runtime_cache, refresh_catalog_cache
 from cyt_mcp.config import AggregatorConfig, load_aggregator_config
 from cyt_mcp.config_holder import ConfigHolder
 from cyt_mcp.runtime_cache import RuntimeToolCache
 from cyt_mcp.tool_identity import tool_name_allowed_for_servers
+from cyt_mcp.workspace_root import uses_claude_project_dir
 
 if TYPE_CHECKING:
     from cyt_mcp.tool_list_notify import ToolListChangedMiddleware
@@ -58,8 +60,8 @@ def root_uri_to_path(uri: str) -> Path | None:
     return None
 
 
-# Canonical workspace per input path. Resolving one spawns ``git rev-parse``, which is slow
-# (worst on Windows), and every tools/list and tools/call asks several times.
+# Canonical workspace per input path. Resolving one walks the filesystem for ``.git``, and
+# every tools/list and tools/call asks several times.
 _canonical_cache: dict[str, Path] = {}
 _canonical_cache_lock = threading.Lock()
 
@@ -70,20 +72,18 @@ def reset_canonical_workspace_cache() -> None:
 
 
 def _canonical_workspace(path: Path) -> Path | None:
-    from cyt.tiers.config import resolve_git_toplevel
+    # Same canonicalizer as the bootstrap ``--workspace`` path (cli / config), so a
+    # subfolder resolves to the same git root whichever way it arrives.
+    from cyt_mcp.workspace_root import canonical_workspace_root
 
     cache_key = str(path)
     with _canonical_cache_lock:
         cached = _canonical_cache.get(cache_key)
     if cached is not None:
         return cached
-    try:
-        resolved = path.expanduser().resolve()
-    except OSError:
+    canonical = canonical_workspace_root(path)
+    if canonical is None:
         return None
-    if not resolved.is_dir():
-        return None
-    canonical = resolve_git_toplevel(resolved) or resolved
     with _canonical_cache_lock:
         _canonical_cache[cache_key] = canonical
         # The result is its own canonical form; callers pass it straight back in.
@@ -101,25 +101,29 @@ async def _canonical_workspace_async(path: Path) -> Path | None:
 
 
 def _resolve_fallback_workspace(fallback: Path) -> Path | None:
-    try:
-        resolved = fallback.expanduser().resolve()
-    except OSError:
-        return None
-    return resolved if resolved.is_dir() else None
+    return _canonical_workspace(fallback)
 
 
 async def resolve_session_workspace_root(
     session: ServerSession,
     *,
     fallback: Path | None,
+    agent: str | None = None,
 ) -> Path | None:
     # Do NOT call session.list_roots() here. Cursor's shared MCP host returns roots
     # asynchronously and may include multiple workspaces in one response; late or
     # orphaned JSON-RPC replies corrupt the stdio stream (unknown request ID /
     # Connection closed). Per-window workspace comes from CYT_WORKSPACE / bootstrap.
+    # Claude Code: CLAUDE_PROJECT_DIR first (same order as the bootstrap resolver), since
+    # an inherited CYT_WORKSPACE is often stale.
     _ = session
-    env_ws = str(os.environ.get("CYT_WORKSPACE") or "").strip()
-    if env_ws:
+    env_keys = ["CYT_WORKSPACE"]
+    if uses_claude_project_dir(agent):
+        env_keys.insert(0, CLAUDE_PROJECT_DIR_ENV)
+    for key in env_keys:
+        env_ws = str(os.environ.get(key) or "").strip()
+        if not env_ws:
+            continue
         canonical = await _canonical_workspace_async(Path(env_ws))
         if canonical is not None:
             return canonical
@@ -205,7 +209,11 @@ class MultiWorkspaceCoordinator:
             self._session_bindings[session_key] = "user"
             return self._bootstrap
         fallback = self._bootstrap.config.workspace_root
-        workspace_root = await resolve_session_workspace_root(session, fallback=fallback)
+        workspace_root = await resolve_session_workspace_root(
+            session,
+            fallback=fallback,
+            agent=self._agent,
+        )
         if workspace_root is None or self._bootstrap_covers(workspace_root):
             runtime = self._bootstrap
             binding_key = self._bootstrap_key or "bootstrap"

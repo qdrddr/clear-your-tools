@@ -1082,6 +1082,23 @@ async def _debug_terminate_response(
     )
 
 
+async def _request_workspace_config(
+    request: Request,
+    kind: str | None,
+    config: dict[str, Any] | None,
+    *,
+    buffer_body: bool,
+) -> dict[str, Any] | None:
+    """Per-request config for ``X-Cyt-Workspace``; *config* itself without the header."""
+    from cyt.proxy.workspace_headers import WORKSPACE_HEADER, request_workspace_config
+
+    if not buffer_body or config is None or not request.headers.get(WORKSPACE_HEADER):
+        return config
+    agent = _launch_agent_from_proxy_request(request, kind)
+    resolved = await asyncio.to_thread(request_workspace_config, request.headers, agent, config)
+    return resolved if resolved is not None else config
+
+
 async def _proxy_request(
     request: Request,
     *,
@@ -1131,6 +1148,14 @@ async def _proxy_request(
     )
     body = await request.body() if buffer_body else b""
     upstream_model = _extract_upstream_model(body, content_type, buffer_body=buffer_body)
+    # Side lookups (tiers, skill permissions, workspace overlay) use the launcher's
+    # X-Cyt-Workspace when present; forwarding/auth keep the app config.
+    request_config = await _request_workspace_config(
+        request,
+        kind,
+        config,
+        buffer_body=buffer_body,
+    )
 
     pruning = None
     pruning_meta: dict[str, Any] | None = None
@@ -1157,7 +1182,7 @@ async def _proxy_request(
             debug=debug,
             debug_log_max_body_bytes=debug_log_max_body_bytes,
             debug_log_dir=debug_log_dir,
-            config=config,
+            config=request_config,
             pruner_settings=pruner_settings,
         )
 
@@ -1168,7 +1193,7 @@ async def _proxy_request(
             upstream_model=upstream_model,
             pruning_pipeline=pruning_pipeline,
             pruning=pruning,
-            config=config or {},
+            config=request_config or {},
             store_full_tools=store_full_tools or debug,
         )
         _schedule_stats_record(stats_db, record)
@@ -1179,7 +1204,7 @@ async def _proxy_request(
             await asyncio.to_thread(
                 record_tools_injected_feedback,
                 pruning.tools_final,
-                config=config or {},
+                config=request_config or {},
             )
 
     if (
@@ -1194,7 +1219,7 @@ async def _proxy_request(
             skills_in=skills_meta.skills_in,
             request_tokens=int(getattr(skills_meta, "request_tokens", 0) or 0),
             skills_final_md=skills_meta.skills_final_md if debug else None,
-            config=config or {},
+            config=request_config or {},
         )
     forward_headers = prepare_forward_headers(
         request.headers,

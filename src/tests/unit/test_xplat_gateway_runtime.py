@@ -253,7 +253,8 @@ async def test_bind_session_resolves_git_root_once_per_workspace(
         git_calls.append(path)
         return workspace.resolve()
 
-    monkeypatch.setattr("cyt.tiers.config.resolve_git_toplevel", _git_toplevel)
+    # cyt-mcp canonicalizes via the hook-side ``.git`` walk (cyt_client.rules_file).
+    monkeypatch.setattr("cyt_client.rules_file.canonical_workspace_root", _git_toplevel)
     monkeypatch.setenv("CYT_WORKSPACE", str(nested))
     config = sample_aggregator_config(workspace_root=workspace)
     coordinator, bootstrap = _coordinator(config, workspace)

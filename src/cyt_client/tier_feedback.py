@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -11,6 +12,14 @@ from cyt_client.port import HOOK_CONNECT_PATH, HOOK_TIER_FEEDBACK_PATH, resolve_
 from cyt_client.rules_file import workspace_root_from_payload
 from cyt_client.transport import loopback_urlopen as urlopen
 from cyt_client.transport import post_timeout_seconds
+
+
+def _tool_call_workspace(payload: dict[str, Any]) -> Path | None:
+    """Root of the tool call in multi-root sessions (MCP namespace, file path), else primary."""
+    from cyt_client.tool_gate import tool_call_root
+
+    call = tool_call_root(payload)
+    return call.root if call is not None else workspace_root_from_payload(payload)
 
 
 def _optional_properties_used(args: dict[str, Any] | None) -> bool:
@@ -45,7 +54,7 @@ def notify_tool_used_feedback(
     catalog: str,
     args: dict[str, Any] | None = None,
 ) -> None:
-    workspace = workspace_root_from_payload(payload)
+    workspace = _tool_call_workspace(payload)
     if workspace is None:
         return
     url = _tier_feedback_url()

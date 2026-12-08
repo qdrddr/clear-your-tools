@@ -58,7 +58,7 @@ def _deny_response(*, user_message: str = "Skill read denied by CYT permissions"
 
 
 def _resolve_skill_directories(config: dict[str, Any], payload: dict[str, Any]) -> list[Path]:
-    from cyt.hook.workspace_config import hook_workspace_from_config
+    from cyt.hook.workspace_config import hook_workspace_roots_from_config
     from cyt.skills.directories import resolve_skill_directories
 
     cwd_raw = payload.get("cwd")
@@ -70,12 +70,20 @@ def _resolve_skill_directories(config: dict[str, Any], payload: dict[str, Any]) 
             cwd = Path(first.strip()).expanduser()
 
     agent = resolve_skills_agent(payload=payload)
-    workspace_root = hook_workspace_from_config(config) or cwd
-    return resolve_skill_directories(
-        config,
-        agent=agent,
-        workspace_root=workspace_root,
-    )
+    roots: list[Path | None] = [*hook_workspace_roots_from_config(config)] or [cwd]
+    directories: list[Path] = []
+    seen: set[Path] = set()
+    for workspace_root in roots:
+        for directory in resolve_skill_directories(
+            config,
+            agent=agent,
+            workspace_root=workspace_root,
+        ):
+            if directory in seen:
+                continue
+            seen.add(directory)
+            directories.append(directory)
+    return directories
 
 
 def _path_under_directories(path: Path, directories: list[Path]) -> bool:

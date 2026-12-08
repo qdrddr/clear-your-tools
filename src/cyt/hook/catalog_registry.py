@@ -82,7 +82,11 @@ def _normalize_catalog_layer(raw: object) -> CatalogLayer | None:
 
 
 def normalize_registry_workspace_path(raw: object) -> str | None:
-    """Return normalized absolute workspace path."""
+    """Return the git-root canonical absolute workspace path (registry key choke point).
+
+    Registration (cyt-mcp push) and lookup (hook request) both go through here, so a
+    subfolder cwd and its repository root map to the same registry entry.
+    """
     if raw is None:
         return None
     text = str(raw).strip()
@@ -92,12 +96,13 @@ def normalize_registry_workspace_path(raw: object) -> str | None:
         WorkspacePathNotAbsoluteError,
         require_absolute_workspace_dir,
     )
+    from cyt_client.rules_file import canonical_workspace_root
 
     try:
         resolved = require_absolute_workspace_dir(text, label="workspace")
     except (WorkspacePathNotAbsoluteError, ValueError, OSError):
         return None
-    return str(resolved)
+    return str(canonical_workspace_root(resolved))
 
 
 def _registry_key(
@@ -464,13 +469,19 @@ def _hydrate_hook_caches_from_registration(
         return
     try:
         from cyt.config import load_config, uses_cyt_mcp_tool_catalog
-        from cyt.cyt_mcp.catalog import apply_fetched_catalog
+        from cyt.cyt_mcp.catalog import (
+            apply_fetched_catalog,
+            drop_multi_root_catalog_states_for_workspace,
+        )
         from cyt.hook.workspace_config import set_hook_workspace_in_config
         from cyt.tools.master_catalog import rebuild_master_catalog
 
         cfg = load_config()
         if not uses_cyt_mcp_tool_catalog(cfg):
             return
+        # Multi-root sessions that include this workspace cached a union built from
+        # the previous push; drop them so the next request re-reads the registry.
+        drop_multi_root_catalog_states_for_workspace(agent, workspace_root)
         cfg = set_hook_workspace_in_config(cfg, Path(workspace_root))
         merged = catalog_for_hook(agent, workspace_root, allow_stale=True)
         apply_fetched_catalog(cfg, merged if merged else tools)

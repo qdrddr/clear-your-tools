@@ -14,23 +14,49 @@ from cyt.permissions.match import (
     is_mcp_server_denied,
     is_skill_permission_denied,
 )
-from cyt.permissions.merge import _load_global_config_for_permissions, effective_permissions
-from cyt.permissions.schema import EffectivePermissions
+from cyt.permissions.merge import (
+    _load_global_config_for_permissions,
+    effective_permissions,
+    global_layer_deny_lists,
+)
+from cyt.permissions.schema import EffectivePermissions, McpPermissions, SkillsPermissions
 from cyt.skills.catalog import SkillEntryRef
 from cyt.skills.nodes import skill_name
 
 
+def _has_permission_entries(block: object) -> bool:
+    return isinstance(block, dict) and bool(block.get("deny") or block.get("allow"))
+
+
 def _config_has_permissions_overlay(config: dict[str, Any]) -> bool:
+    """True when *config* carries a skills or tools/MCP permission overlay.
+
+    Covers ``skills.permissions``, ``mcp.permissions``, ``agents.<a>.skills.permissions``
+    and (when they hold entries: bundled defaults ship empty lists) ``tools.permissions``
+    and ``agents.<a>.tools|mcp.permissions``, so a merged multi-root config (secondary
+    roots' denies unioned in) is used instead of reloading global + primary from disk.
+    """
+    from cyt.config.sections import agent_tools_permissions_raw, global_mcp_permissions_raw
+
     skills = config.get("skills")
     if isinstance(skills, dict) and "permissions" in skills:
         return True
+    if _has_permission_entries(global_mcp_permissions_raw(config)):
+        return True
     agents = config.get("agents")
     if isinstance(agents, dict):
-        for agent_block in agents.values():
+        for agent_name, agent_block in agents.items():
             if not isinstance(agent_block, dict):
                 continue
             skills_block = agent_block.get("skills")
             if isinstance(skills_block, dict) and "permissions" in skills_block:
+                return True
+            if _has_permission_entries(agent_tools_permissions_raw(config, str(agent_name))):
+                return True
+            legacy_mcp = agent_block.get("mcp")
+            if isinstance(legacy_mcp, dict) and _has_permission_entries(
+                legacy_mcp.get("permissions"),
+            ):
                 return True
     mcp = config.get("mcp")
     return isinstance(mcp, dict) and "permissions" in mcp
@@ -57,12 +83,39 @@ def resolve_effective_permissions(
     else:
         global_cfg = config
         workspace_config = {} if workspace_path is None else None
-    return effective_permissions(
+    effective = effective_permissions(
         agent=resolved_agent,
         global_config=global_cfg,
         workspace_config=workspace_config,
         workspace_root=workspace_path,
     )
+    if global_cfg is config:
+        # The request config may be a long-lived snapshot (daemon spawn config): also
+        # honour denies added to the on-disk user config since. Deny-only union.
+        disk_mcp_deny, disk_skills_deny = global_layer_deny_lists(
+            _load_global_config_for_permissions(),
+            resolved_agent,
+        )
+        effective = EffectivePermissions(
+            mcp=McpPermissions(
+                deny=_union_deny(effective.mcp.deny, disk_mcp_deny),
+                allow=effective.mcp.allow,
+            ),
+            skills=SkillsPermissions(
+                deny=_union_deny(effective.skills.deny, disk_skills_deny),
+                allow=effective.skills.allow,
+            ),
+        )
+    return effective
+
+
+def _union_deny(*layers: tuple[str, ...]) -> tuple[str, ...]:
+    merged: list[str] = []
+    for layer in layers:
+        for entry in layer:
+            if entry not in merged:
+                merged.append(entry)
+    return tuple(merged)
 
 
 def filter_mcp_servers(

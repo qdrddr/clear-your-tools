@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
@@ -15,6 +16,14 @@ from cyt_client.transport import loopback_urlopen as urlopen
 from cyt_client.transport import post_timeout_seconds
 
 _CAPTURE_TIMEOUT_SECONDS = 0.5
+
+
+def _tool_call_workspace(payload: dict[str, Any]) -> Path | None:
+    """Root of the tool call in multi-root sessions (MCP namespace, file path), else primary."""
+    from cyt_client.tool_gate import tool_call_root
+
+    call = tool_call_root(payload)
+    return call.root if call is not None else workspace_root_from_payload(payload)
 
 
 def _record_url() -> str | None:
@@ -34,7 +43,7 @@ def notify_tool_examples_capture(payload: dict[str, Any]) -> None:
     capture = extract_post_tool_example_capture(payload)
     if capture is None:
         return
-    workspace = workspace_root_from_payload(payload)
+    workspace = _tool_call_workspace(payload)
     if workspace is None:
         return
     url = _record_url()

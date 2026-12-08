@@ -446,7 +446,7 @@ def build_tier_proposals(
         explicit=agent,
     )
     scoped_config, _ws = resolve_hook_request_config(
-        {"workspace_root": str(project_root)},
+        {"cwd": str(project_root)},
         status_agent,
         base_config=base_config,
     )
@@ -663,7 +663,7 @@ def build_wizard_tier_notes(
         explicit=agent,
     )
     scoped_config, _ws = resolve_hook_request_config(
-        {"workspace_root": str(project_root)},
+        {"cwd": str(project_root)},
         status_agent,
         base_config=base_config,
     )

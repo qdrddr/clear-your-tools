@@ -212,17 +212,38 @@ def _resolved_dir(path: Path) -> Path | None:
     return resolved if resolved.is_dir() else resolved.parent
 
 
+def _is_at_or_above_home(path: Path) -> bool:
+    """True when *path* is the user home directory or one of its ancestors.
+
+    A repository rooted there (a dotfiles repo in ``~``) never scopes a project: the hook
+    side (:func:`cyt_client.rules_file.canonical_workspace_root`) ignores it, so we must too.
+    """
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    return resolved == home or resolved in home.parents
+
+
 def _git_dir_walk_root(start: Path) -> Path | None:
-    """Nearest ancestor holding ``.git`` (a directory, or a file for worktrees/submodules)."""
-    current = start
-    for _ in range(64):
-        if (current / ".git").exists():
-            return current.resolve()
-        parent = current.parent
-        if parent == current:
-            break
-        current = parent
-    return None
+    """Nearest ancestor holding ``.git`` (a directory, or a file for worktrees/submodules).
+
+    Delegates to the hook-side canonicalizer, so a repository at or above the user home is
+    ignored (None, i.e. "not inside a repo").
+    """
+    from cyt_client.rules_file import canonical_workspace_root
+
+    root = canonical_workspace_root(start)
+    if _is_at_or_above_home(root):
+        return None
+    try:
+        return root if (root / ".git").exists() else None
+    except OSError:
+        return None
 
 
 def _git_cli_toplevel(start: Path) -> Path | None:
@@ -251,8 +272,20 @@ def _git_cli_toplevel(start: Path) -> Path | None:
 
 
 def _git_toplevel(start: Path) -> Path | None:
-    """Git root for an existing directory: cheap ``.git`` walk first, git CLI as fallback."""
-    return _git_dir_walk_root(start) or _git_cli_toplevel(start)
+    """Git root for an existing directory: cheap ``.git`` walk first, git CLI as fallback.
+
+    Neither source may name a repository at or above the user home (see
+    :func:`_is_at_or_above_home`); such a path counts as "not inside a repo".
+    """
+    walked = _git_dir_walk_root(start)
+    if walked is not None:
+        return walked
+    if _is_at_or_above_home(start):
+        return None
+    cli_root = _git_cli_toplevel(start)
+    if cli_root is None or _is_at_or_above_home(cli_root):
+        return None
+    return cli_root
 
 
 def resolve_git_toplevel(path: Path) -> Path | None:

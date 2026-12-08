@@ -150,12 +150,13 @@ class TestHookModeCodexArgs:
         )
 
         assert result == 0
+        # Top-level ``-c`` overrides precede the user's args (never after ``--``).
         assert captured["cmd"] == [
             "codex",
-            "-m",
-            "gpt-5.4-mini",
             "-c",
             'model_provider="openai"',
+            "-m",
+            "gpt-5.4-mini",
         ]
 
     def test_hook_mode_run_skips_auth_env(

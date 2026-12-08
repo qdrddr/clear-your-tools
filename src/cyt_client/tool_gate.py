@@ -21,6 +21,12 @@ from cyt_client.sessions import (
     read_tools_inject_enabled,
     session_log_path,
 )
+from cyt_client.tool_root import (
+    CYT_MCP_TOOL_PREFIX_RE,
+    ToolCallRoot,
+    is_cyt_mcp_namespace,
+    root_for_tool_call,
+)
 
 _GATED_CATALOGS = frozenset({"mcpc", "cyt_mcp", "definitions"})
 _PRE_TOOL_EVENTS = frozenset({"preToolUse", "PreToolUse"})
@@ -140,10 +146,9 @@ def _normalize_mcp_double_underscore_name(name: str) -> str | None:
 
 
 def _strip_cyt_mcp_user_prefix(name: str) -> str:
-    for prefix in ("user-cyt-mcp-", "user_cyt_mcp_"):
-        if name.startswith(prefix):
-            return name[len(prefix) :]
-    return name
+    """Drop a harness server prefix (``user-cyt-mcp-``, ``project-1-repo-cyt-mcp-ws-``)."""
+    match = CYT_MCP_TOOL_PREFIX_RE.match(name)
+    return name[match.end() :] if match else name
 
 
 def _normalize_mcp_underscore_tool_name(name: str, *, agent: str | None) -> str | None:
@@ -222,15 +227,9 @@ def _extract_dynamic_mcp_tool_call(
     lowered = tool_name.strip().lower().replace("-", "")
     if lowered not in {"calldynamictool", "mcpcalldynamictool"}:
         return None, None
-    namespace = str(args.get("namespace") or "").strip().lower()
+    namespace = str(args.get("namespace") or "").strip()
     inner_name = args.get("toolName") or args.get("tool_name")
-    if namespace not in {
-        "user-cyt-mcp",
-        "cyt-mcp",
-        "cyt-mcp-usr",
-        "cyt-mcp-ws",
-        "user_cyt_mcp",
-    }:
+    if not is_cyt_mcp_namespace(namespace):
         return None, None
     if not isinstance(inner_name, str) or not inner_name.strip():
         return None, None
@@ -320,6 +319,8 @@ def _raw_routes_through_cyt_mcp_server(raw_name: str) -> bool:
     name = raw_name.strip()
     if not name:
         return False
+    if CYT_MCP_TOOL_PREFIX_RE.match(name):
+        return True
     if name.startswith("mcp__"):
         parts = [part for part in name.split("__") if part]
         if len(parts) >= 2 and parts[1] in _CYT_MCP_SERVER_NAMES:
@@ -832,6 +833,10 @@ def _validate_catalog_tool_pre_tool_call(
         return _allow()
 
     catalog_tool_name = tool_name
+    if catalog == "cyt_mcp":
+        wrong_root = _deny_tool_from_other_root(payload, catalogs, tool_name)
+        if wrong_root is not None:
+            return wrong_root
     return _validate_gated_catalog_tool(
         catalog,
         catalog_tool_name,
@@ -840,6 +845,43 @@ def _validate_catalog_tool_pre_tool_call(
         payload=payload,
         requested_tool_name=tool_name,
         hallucination_on=hallucination_on,
+    )
+
+
+def tool_call_root(payload: dict[str, Any]) -> ToolCallRoot | None:
+    """Workspace root of this hook's tool call (see :mod:`cyt_client.tool_root`)."""
+    raw_name = _first_str(payload, "tool_name", "toolName", "tool", "name")
+    return root_for_tool_call(payload, tool_name=raw_name, args=_extract_tool_args(payload))
+
+
+def _same_root(left: str, right: Path) -> bool:
+    import os
+
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(
+        os.path.normpath(str(right)),
+    )
+
+
+def _deny_tool_from_other_root(
+    payload: dict[str, Any],
+    catalogs: dict[str, dict[str, Any]],
+    tool_name: str,
+) -> PreToolValidation | None:
+    """Deny a workspace tool called through a root's ``cyt-mcp-ws`` that does not serve it."""
+    tool = _find_tool_in_catalog(catalogs, "cyt_mcp", tool_name)
+    owners = tool.get("cyt_workspace_roots") if tool is not None else None
+    if not isinstance(owners, list) or not owners:
+        return None
+    call = tool_call_root(payload)
+    if call is None or call.source != "mcp_namespace":
+        return None
+    if any(isinstance(owner, str) and _same_root(owner, call.root) for owner in owners):
+        return None
+    available = ", ".join(str(owner) for owner in owners)
+    return _deny(
+        f"Tool {tool_name!r} is not served by the cyt-mcp-ws server of workspace root "
+        f"{str(call.root)!r}. It is available from the cyt-mcp-ws server of: {available}. "
+        "Call it through that root's cyt-mcp-ws server.",
     )
 
 
@@ -1317,10 +1359,9 @@ def extract_post_tool_example_capture(payload: dict[str, Any]) -> dict[str, Any]
     ok, _reason = validate_json_schema(raw_args, schema)
     if not ok:
         return None
-    from cyt_client.rules_file import workspace_root_from_payload
-
     server_keys = _server_keys_from_catalogs(catalogs)
-    workspace = workspace_root_from_payload(payload)
+    call = tool_call_root(payload)
+    workspace = call.root if call is not None else None
     mcp_server, bare_tool_name = _resolve_mcp_server_and_tool_name(
         tool,
         catalog_tool_name,

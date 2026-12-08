@@ -582,6 +582,10 @@ def _tool_record_core_for_catalog_bundle(
 
         if not is_meta_tool(name):
             _stamp_cyt_mcp_identity(record, tool)
+        owners = tool.get("cyt_workspace_roots")
+        if isinstance(owners, list) and owners:
+            # Multi-root: which per-root cyt-mcp-ws servers expose this tool (tool gate).
+            record["cyt_workspace_roots"] = [str(item) for item in owners if str(item).strip()]
     description = tool.get("description")
     if description is not None and str(description).strip():
         record["description"] = str(description).strip()

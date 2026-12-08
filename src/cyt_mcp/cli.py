@@ -553,23 +553,40 @@ async def _run_server(config: AggregatorConfig, *, aggregator_path: Path | None 
     return 0
 
 
-def _resolve_cyt_mcp_workspace_folder(raw: str | None) -> Path | None:
+def _resolve_cyt_mcp_workspace_folder(raw: str | None, *, agent: str | None = None) -> Path | None:
+    """Workspace for this gateway, canonicalized to its git root.
+
+    An explicit absolute ``--workspace`` wins. Otherwise Claude Code's
+    ``CLAUDE_PROJECT_DIR`` (for ``--agent claude``), then the consumer resolver
+    (``CYT_WORKSPACE``, shell env, cwd, active-workspace registry).
+    """
     from cyt.hook.workspace_resolution import (
         WorkspacePathNotAbsoluteError,
         _is_template_workspace_value,
         require_absolute_workspace_dir,
         resolve_consumer_project_root,
     )
+    from cyt_mcp.workspace_root import canonical_workspace_root, claude_project_dir_workspace
 
-    if raw is not None and str(raw).strip():
-        text = str(raw).strip()
-        if _is_template_workspace_value(text):
-            return resolve_consumer_project_root()
+    text = str(raw).strip() if raw is not None else ""
+    if text and not _is_template_workspace_value(text):
         try:
-            return require_absolute_workspace_dir(text, label="--workspace")
+            explicit = require_absolute_workspace_dir(text, label="--workspace")
         except WorkspacePathNotAbsoluteError:
-            return resolve_consumer_project_root()
-    return resolve_consumer_project_root()
+            pass
+        else:
+            canonical = canonical_workspace_root(explicit)
+            # None only for the user home (never a workspace): fall through to the
+            # remaining sources instead of scoping the gateway to ``~``.
+            if canonical is not None:
+                return canonical
+    claude_root = claude_project_dir_workspace(agent)
+    if claude_root is not None:
+        return claude_root
+    root = resolve_consumer_project_root(agent=agent)
+    if root is None:
+        return None
+    return canonical_workspace_root(root) or root
 
 
 def _run_subcommand(args: argparse.Namespace, workspace_folder: Path | None) -> int:
@@ -602,9 +619,14 @@ def _run_subcommand(args: argparse.Namespace, workspace_folder: Path | None) -> 
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
-    workspace_folder = _resolve_cyt_mcp_workspace_folder(getattr(args, "workspace", None))
 
     try:
+        # Inside the try: a bad ``--workspace`` (missing dir, ``~``) or a workspace env
+        # conflict is one clean error line, not a traceback in the agent's MCP log.
+        workspace_folder = _resolve_cyt_mcp_workspace_folder(
+            getattr(args, "workspace", None),
+            agent=getattr(args, "agent", None),
+        )
         if args.command is not None:
             return _run_subcommand(args, workspace_folder)
         config = load_aggregator_config(

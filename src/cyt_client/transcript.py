@@ -13,6 +13,7 @@ from cyt_client.rules_file import (
     is_rules_placeholder_body,
     rules_file_path,
     rules_injection_needs_format_refresh,
+    rules_workspace_from_payload,
     workspace_path_string,
     workspace_root_from_payload,
 )
@@ -76,7 +77,7 @@ def _strip_rules_mdc_frontmatter(content: str) -> str:
 
 
 def _attach_cyt_rules_injection(data: dict[str, Any]) -> bool:
-    workspace = workspace_root_from_payload(data)
+    workspace = rules_workspace_from_payload(data)
     if workspace is None:
         return False
     path = rules_file_path(workspace)

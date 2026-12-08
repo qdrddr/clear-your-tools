@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
+import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -105,31 +108,315 @@ def _workspace_path_from_cwd() -> str | None:
     return None
 
 
-def workspace_path_string(payload: dict[str, Any]) -> str | None:
-    """Return the raw workspace path string from a hook payload, if present."""
-    for layer in _payload_layers(payload):
-        cwd = layer.get("cwd")
-        if isinstance(cwd, str) and cwd.strip():
-            return normalize_workspace_path_string(cwd)
+_GIT_WALK_MAX_DEPTH = 64
+# At most this many workspace candidates (``workspace_roots`` + ``cwd``) are probed.
+_MAX_WORKSPACE_CANDIDATES = 16
+# Payload flag: ``workspace_roots[0]`` is an explicit primary root (Claude project dir,
+# proxy ``X-Cyt-Workspace``), so the "first cyt-initialized root" preference is skipped.
+PRIMARY_PINNED_KEY = "cyt_workspace_primary_pinned"
+# Marker directory of a cyt-initialized workspace (preferred as the primary root).
+_CYT_WORKSPACE_MARKER = Path(".agents") / "cyt" / "config"
 
+_CANONICAL_CACHE_TTL_SECONDS = 30.0
+_CANONICAL_CACHE_MAX_ENTRIES = 512
+_canonical_cache: dict[str, tuple[float, Path]] = {}
+_canonical_cache_lock = threading.Lock()
+
+# Short-lived memo so one hook payload resolves its roots once even though
+# ``workspace_root_from_payload`` / ``workspace_path_string`` / rules helpers each ask.
+_ROOTS_MEMO_TTL_SECONDS = 1.0
+_ROOTS_MEMO_MAX_ENTRIES = 64
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    raw: str
+    from_cwd: bool
+
+
+@dataclass(frozen=True)
+class _ResolvedRoots:
+    """Canonical roots (primary first) plus the raw folder that maps to the primary."""
+
+    roots: tuple[Path, ...] = ()
+    primary_raw: Path | None = None
+
+
+_roots_memo: dict[tuple[str, ...], tuple[float, _ResolvedRoots]] = {}
+_roots_memo_lock = threading.Lock()
+
+
+def clear_workspace_root_caches() -> None:
+    """Drop cached git-root walks and payload root resolutions (mainly for tests)."""
+    with _canonical_cache_lock:
+        _canonical_cache.clear()
+    with _roots_memo_lock:
+        _roots_memo.clear()
+
+
+def _resolved_path(path: Path) -> Path:
+    try:
+        return path.expanduser().resolve()
+    except OSError:
+        return path.expanduser()
+
+
+def _canonical_cache_key(path: Path) -> str | None:
+    text = str(path)
+    if not os.path.isabs(text):
+        return None
+    return os.path.normcase(os.path.normpath(text))
+
+
+def canonical_workspace_root(path: Path) -> Path:
+    """Return the nearest ancestor of *path* holding ``.git`` (dir or file), else *path*.
+
+    No subprocess: a plain upward walk, so worktrees and submodules (``.git`` file)
+    are their own root. A repository at (or above) the user home directory is
+    ignored, so a dotfiles repo in ``~`` never swallows project folders. Results for
+    absolute paths are cached per process for a short TTL.
+    """
+    key = _canonical_cache_key(path)
+    if key is not None:
+        now = time.monotonic()
+        with _canonical_cache_lock:
+            hit = _canonical_cache.get(key)
+            if hit is not None and now - hit[0] < _CANONICAL_CACHE_TTL_SECONDS:
+                return hit[1]
+    result = _walk_canonical_workspace_root(path)
+    if key is not None:
+        with _canonical_cache_lock:
+            _canonical_cache.pop(key, None)
+            while len(_canonical_cache) >= _CANONICAL_CACHE_MAX_ENTRIES:
+                _canonical_cache.pop(next(iter(_canonical_cache)))
+            _canonical_cache[key] = (time.monotonic(), result)
+    return result
+
+
+def _walk_canonical_workspace_root(path: Path) -> Path:
+    resolved = _resolved_path(path)
+    try:
+        home = Path.home().resolve()
+    except (OSError, RuntimeError):
+        home = None
+    current = resolved
+    for _ in range(_GIT_WALK_MAX_DEPTH):
+        if home is not None and (current == home or current in home.parents):
+            break
+        try:
+            if (current / ".git").exists():
+                return current
+        except OSError:
+            break
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
+    return resolved
+
+
+def _workspace_dedupe_key(path: Path) -> str:
+    return os.path.normcase(str(path))
+
+
+def _is_network_path(raw: str) -> bool:
+    r"""UNC (``\\host``), ``\\?\`` and ``//host`` paths: never probed on Windows (SMB)."""
+    if os.name != "nt":
+        return False
+    return raw.startswith(("\\\\", "//", "\\/", "/\\"))
+
+
+def _payload_candidates(payload: dict[str, Any]) -> list[_Candidate]:
+    """``workspace_roots`` entries from every payload layer, then ``cwd``."""
+    candidates: list[_Candidate] = []
+    layers = _payload_layers(payload)
+    for layer in layers:
         roots = layer.get("workspace_roots")
         if isinstance(roots, list):
             for root in roots:
                 if isinstance(root, str) and root.strip():
-                    return normalize_workspace_path_string(root)
+                    candidates.append(
+                        _Candidate(normalize_workspace_path_string(root), from_cwd=False),
+                    )
+    for layer in layers:
+        cwd = layer.get("cwd")
+        if isinstance(cwd, str) and cwd.strip():
+            candidates.append(_Candidate(normalize_workspace_path_string(cwd), from_cwd=True))
+    return candidates
+
+
+def _explicit_payload_workspace_candidates(payload: dict[str, Any]) -> list[str]:
+    return [candidate.raw for candidate in _payload_candidates(payload)]
+
+
+def _has_cyt_workspace_setup(root: Path) -> bool:
+    try:
+        return (root / _CYT_WORKSPACE_MARKER).is_dir()
+    except OSError:
+        return False
+
+
+def _limit_candidates(candidates: list[_Candidate]) -> list[_Candidate]:
+    """Cap candidates, always keeping room for the first ``cwd`` entry."""
+    roots = [candidate for candidate in candidates if not candidate.from_cwd]
+    cwds = [candidate for candidate in candidates if candidate.from_cwd][:1]
+    return roots[: _MAX_WORKSPACE_CANDIDATES - len(cwds)] + cwds
+
+
+def payload_pins_primary(payload: dict[str, Any]) -> bool:
+    """True when ``workspace_roots[0]`` is an explicit primary (see :data:`PRIMARY_PINNED_KEY`)."""
+    return any(layer.get(PRIMARY_PINNED_KEY) is True for layer in _payload_layers(payload))
+
+
+def _resolve_candidates(candidates: list[_Candidate], *, pinned: bool = False) -> _ResolvedRoots:
+    roots: list[Path] = []
+    seen: set[str] = set()
+    # Per canonical root: first raw ``workspace_roots`` entry, first raw ``cwd``.
+    raw_roots: dict[str, Path] = {}
+    raw_cwds: dict[str, Path] = {}
+    for candidate in _limit_candidates(candidates):
+        raw = candidate.raw
+        if not raw or _is_unexpanded_template(raw) or _is_network_path(raw):
+            continue
+        normalized = os.path.normpath(raw)
+        if _is_network_path(normalized):
+            continue
+        path = Path(normalized)
+        if not path.is_absolute() or not is_valid_workspace_root(path):
+            continue
+        root = canonical_workspace_root(path)
+        if not is_valid_workspace_root(root):
+            continue
+        key = _workspace_dedupe_key(root)
+        (raw_cwds if candidate.from_cwd else raw_roots).setdefault(key, path)
+        if key in seen:
+            continue
+        seen.add(key)
+        roots.append(root)
+    if not roots:
+        return _ResolvedRoots()
+    # Prefer the first cyt-initialized ``workspace_roots`` folder as primary, unless the
+    # caller pinned ``workspace_roots[0]`` (Claude project dir, proxy launch header).
+    # ``cwd`` is never promoted: it follows the agent's ``cd`` and would move the primary.
+    primary_index = 0
+    if not pinned:
+        primary_index = next(
+            (
+                index
+                for index, root in enumerate(roots)
+                if _workspace_dedupe_key(root) in raw_roots and _has_cyt_workspace_setup(root)
+            ),
+            0,
+        )
+    primary = roots[primary_index]
+    ordered = (primary, *roots[:primary_index], *roots[primary_index + 1 :])
+    key = _workspace_dedupe_key(primary)
+    return _ResolvedRoots(roots=ordered, primary_raw=raw_roots.get(key) or raw_cwds.get(key))
+
+
+def _resolve_candidates_memo(
+    candidates: list[_Candidate],
+    *,
+    pinned: bool = False,
+) -> _ResolvedRoots:
+    memo_key = (
+        str(int(pinned)),
+        *(
+            f"{int(candidate.from_cwd)}{candidate.raw}"
+            for candidate in _limit_candidates(candidates)
+        ),
+    )
+    now = time.monotonic()
+    with _roots_memo_lock:
+        hit = _roots_memo.get(memo_key)
+        if hit is not None and now - hit[0] < _ROOTS_MEMO_TTL_SECONDS:
+            return hit[1]
+    result = _resolve_candidates(candidates, pinned=pinned)
+    with _roots_memo_lock:
+        _roots_memo.pop(memo_key, None)
+        while len(_roots_memo) >= _ROOTS_MEMO_MAX_ENTRIES:
+            _roots_memo.pop(next(iter(_roots_memo)))
+        _roots_memo[memo_key] = (time.monotonic(), result)
+    return result
+
+
+def _resolved_roots_for_payload(payload: dict[str, Any]) -> _ResolvedRoots:
+    explicit = _payload_candidates(payload)
+    if explicit:
+        return _resolve_candidates_memo(explicit, pinned=payload_pins_primary(payload))
+    env_path = _workspace_path_from_env()
+    if env_path:
+        resolved = _resolve_candidates_memo([_Candidate(env_path, from_cwd=True)])
+        if resolved.roots:
+            return resolved
+    cwd_path = _workspace_path_from_cwd()
+    if cwd_path:
+        return _resolve_candidates_memo([_Candidate(cwd_path, from_cwd=True)])
+    return _ResolvedRoots()
+
+
+def workspace_roots_from_payload(payload: dict[str, Any]) -> list[Path]:
+    """Return every hook workspace root (git-root canonical, deduped), primary first.
+
+    Candidates: all ``workspace_roots`` entries, then ``cwd`` (at most
+    ``_MAX_WORKSPACE_CANDIDATES``). The user home, missing, non-directory and (on
+    Windows) UNC paths are dropped. The primary is the first root with cyt workspace
+    setup (``.agents/cyt/config``), else the first root; the others keep their
+    order. When the payload names no workspace at all, the env (``CYT_WORKSPACE`` …)
+    and process-cwd fallbacks apply.
+    """
+    return list(_resolved_roots_for_payload(payload).roots)
+
+
+def _legacy_workspace_path_string(payload: dict[str, Any]) -> str | None:
+    explicit = _explicit_payload_workspace_candidates(payload)
+    if explicit:
+        return explicit[0]
     if env_path := _workspace_path_from_env():
         return env_path
     return _workspace_path_from_cwd()
 
 
+def workspace_path_string(payload: dict[str, Any]) -> str | None:
+    """Return the primary workspace path string from a hook payload, if present.
+
+    Same root as :func:`workspace_root_from_payload` when one is valid; otherwise the
+    first raw candidate (normalized) so callers can still label an invalid workspace.
+    """
+    roots = _resolved_roots_for_payload(payload).roots
+    if roots:
+        return str(roots[0])
+    return _legacy_workspace_path_string(payload)
+
+
 def workspace_root_from_payload(payload: dict[str, Any]) -> Path | None:
-    path_string = workspace_path_string(payload)
+    """Primary hook workspace (see :func:`workspace_roots_from_payload`), git-root canonical."""
+    roots = _resolved_roots_for_payload(payload).roots
+    if roots:
+        return roots[0]
+    path_string = _legacy_workspace_path_string(payload)
     if path_string is None:
         return None
     workspace = Path(normalize_workspace_path_string(path_string))
     if _is_user_profile_root(workspace):
         return None
     return workspace
+
+
+def rules_workspace_from_payload(payload: dict[str, Any]) -> Path | None:
+    """Folder that holds the single Cursor rules file for this payload.
+
+    Cursor only reads rules from folders it opened, so this is the raw (normalized,
+    not git-root canonicalized) ``workspace_roots`` entry that maps to the primary
+    root, else the raw ``cwd`` when the primary came from ``cwd`` only. Session logs,
+    config, registry and tiers keep using the canonical primary.
+    """
+    resolved = _resolved_roots_for_payload(payload)
+    if resolved.primary_raw is not None:
+        return resolved.primary_raw
+    if resolved.roots:
+        return resolved.roots[0]
+    return workspace_root_from_payload(payload)
 
 
 def _is_user_profile_root(path: Path) -> bool:
@@ -158,7 +445,7 @@ def rules_file_path(workspace: Path) -> Path:
 
 def _gitignore_entry_for_rules_path(workspace: Path, path: Path) -> str | None:
     try:
-        return str(path.relative_to(workspace))
+        return path.relative_to(workspace).as_posix()
     except ValueError:
         return None
 
@@ -533,19 +820,45 @@ def extract_rules_merge_sections(body: bytes) -> bool:
     return False
 
 
+def _inside_git_work_tree(workspace: Path) -> bool:
+    """True when *workspace* holds ``.git`` or sits below a (non-home) repository."""
+    try:
+        if (workspace / ".git").exists():
+            return True
+    except OSError:
+        return False
+    root = canonical_workspace_root(workspace)
+    return _workspace_dedupe_key(root) != _workspace_dedupe_key(_resolved_path(workspace))
+
+
 def ensure_gitignore_entry(workspace: Path, rel_path: str = GITIGNORE_ENTRY) -> None:
-    git_dir = workspace / ".git"
-    if not git_dir.is_dir():
+    """Add *rel_path* (POSIX separators, relative to *workspace*) to ``workspace/.gitignore``.
+
+    Applies when *workspace* is a git root (``.git`` dir or file: worktree /
+    submodule) or a subfolder of a git work tree: a nested ``.gitignore`` there is
+    valid git and keeps the entry relative to the folder Cursor opened. A backslash
+    variant of the same entry written by older versions is rewritten in place.
+    """
+    if not _inside_git_work_tree(workspace):
         return
 
     gitignore_path = workspace / ".gitignore"
-    line = rel_path.strip()
+    line = rel_path.strip().replace("\\", "/")
     if not line:
         return
 
     if gitignore_path.is_file():
         existing = gitignore_path.read_text(encoding="utf-8")
-        if any(entry.strip() == line for entry in existing.splitlines()):
+        lines = existing.splitlines()
+        if any(entry.strip() == line for entry in lines):
+            return
+        legacy = [i for i, entry in enumerate(lines) if entry.strip().replace("\\", "/") == line]
+        if legacy:
+            lines[legacy[0]] = line
+            for index in reversed(legacy[1:]):
+                del lines[index]
+            trailing = "\n" if existing.endswith("\n") else ""
+            gitignore_path.write_text("\n".join(lines) + trailing, encoding="utf-8")
             return
         suffix = "" if existing.endswith("\n") or not existing else "\n"
         gitignore_path.write_text(f"{existing}{suffix}{line}\n", encoding="utf-8")

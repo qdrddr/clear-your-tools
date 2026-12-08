@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tomllib
+from pathlib import Path
 from typing import Any
 
 from cyt.launch.agent_credentials import AgentAuthBinding
@@ -22,6 +23,9 @@ PROVIDER_NAME = "cyt"
 CYT_FALLBACK_PROVIDER = "openai"
 MANAGED_START = "# cyt-launch-managed-start"
 MANAGED_END = "# cyt-launch-managed-end"
+
+# Codex sends ``env_http_headers`` only when the named env var is set and non-empty.
+WORKSPACE_HEADER_ENV = "CYT_CODEX_WORKSPACE_HEADER"
 
 _MANAGED_OVERRIDE_PATTERNS = (
     re.compile(r"^model_provider\s*="),
@@ -325,6 +329,69 @@ def build_codex_env(
     return env
 
 
+def _codex_cd_arg(agent_args: list[str]) -> str | None:
+    """Return the ``-C`` / ``--cd`` working-directory value, if passed."""
+    value: str | None = None
+    index = 0
+    while index < len(agent_args):
+        arg = agent_args[index]
+        index += 1
+        if arg == "--":
+            break
+        if arg in ("-C", "--cd") and index < len(agent_args):
+            value = agent_args[index]
+            index += 1
+        elif arg.startswith("--cd="):
+            value = arg.split("=", 1)[1]
+    return value if value and value.strip() else None
+
+
+def codex_workspace_root(config: dict[str, Any], agent_args: list[str]) -> Path | None:
+    """Git root of the directory Codex will work in."""
+    from cyt.proxy.workspace_headers import launch_workspace_root
+    from cyt_client.rules_file import canonical_workspace_root, is_valid_workspace_root
+
+    cd_value = _codex_cd_arg(agent_args)
+    if cd_value is not None:
+        candidate = Path(cd_value).expanduser()
+        if not candidate.is_absolute():
+            candidate = Path.cwd() / candidate
+        if not candidate.is_dir():
+            return None
+        root = canonical_workspace_root(candidate)
+        return root if is_valid_workspace_root(root) else None
+    return launch_workspace_root(config, "codex")
+
+
+def apply_workspace_header(
+    env: dict[str, str],
+    *,
+    config: dict[str, Any],
+    agent_args: list[str],
+) -> list[str]:
+    """Set the workspace header env var; return ``-c`` args wiring it to the cyt provider."""
+    from cyt.proxy.workspace_headers import WORKSPACE_HEADER, encode_header_path
+
+    root = codex_workspace_root(config, agent_args)
+    if root is None:
+        return []
+    env[WORKSPACE_HEADER_ENV] = encode_header_path(root)
+    return [
+        "-c",
+        f"model_providers.{PROVIDER_NAME}.env_http_headers="
+        f'{{"{WORKSPACE_HEADER}"="{WORKSPACE_HEADER_ENV}"}}',
+    ]
+
+
+def codex_argv(codex: str, agent_args: list[str], launch_args: list[str]) -> list[str]:
+    """Full Codex argv: our top-level ``-c`` overrides first, then the user's args.
+
+    Appending them would put them after a user ``--`` (prompt text) or inside a
+    subcommand's trailing arguments, where Codex does not read them as config.
+    """
+    return [codex, *launch_args, *agent_args]
+
+
 def run(
     *,
     config: dict[str, Any],
@@ -350,9 +417,15 @@ def run(
     codex = find_codex()
     inject_auth = use_proxy or switch_provider
     env = build_codex_env(auth_binding=auth_binding if inject_auth else None)
-    reject_cmd_shim_unsafe_args(codex, [*agent_args, *launch_args], label="codex")
+    if use_proxy:
+        launch_args = [
+            *launch_args,
+            *apply_workspace_header(env, config=config, agent_args=agent_args),
+        ]
+    argv = codex_argv(codex, agent_args, launch_args)
+    reject_cmd_shim_unsafe_args(codex, argv[1:], label="codex")
     try:
-        result = subprocess.run([codex, *agent_args, *launch_args], env=env, check=False)
+        result = subprocess.run(argv, env=env, check=False)
     except KeyboardInterrupt:
         return 130
     return int(result.returncode)

@@ -144,6 +144,7 @@ def _path_from_env_value(raw: str, *, label: str) -> Path | None:
 
 
 def _canonical_git_root(path: Path) -> Path | None:
+    """Git root of *path* (or *path* itself), never a repo at or above the user home."""
     from cyt.tiers.config import resolve_git_toplevel
 
     return resolve_git_toplevel(path)
@@ -415,14 +416,19 @@ def resolve_consumer_project_root(
     config: dict[str, Any] | None = None,
     agent: str | None = None,
 ) -> Path | None:
-    """Return git root for tier/MCP scoping, excluding ephemeral workspaces."""
+    """Return git root for tier/MCP scoping, excluding ephemeral workspaces and the home dir.
+
+    The user home is never a project (same rule as the hook side's
+    :func:`cyt_client.rules_file.is_valid_workspace_root`).
+    """
     from cyt.common.paths import is_ephemeral_workspace_path
+    from cyt.hook.install_scope import is_user_profile_root
 
     resolution = resolve_consumer_workspace(workspace=workspace, config=config, agent=agent)
     root = resolution.root
     if root is None:
         return None
-    if is_ephemeral_workspace_path(root):
+    if is_ephemeral_workspace_path(root) or is_user_profile_root(root):
         return None
     return root
 
