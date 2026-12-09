@@ -164,12 +164,11 @@ fn content_retrieve_result_includes_matched_and_restored_nodes() -> Result<(), S
     let node_ids: Vec<u32> = result
         .get("node_ids")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     assert!(node_ids.contains(&2));
     assert!(node_ids.contains(&3));
 

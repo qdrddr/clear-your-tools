@@ -99,8 +99,7 @@ pub fn extract_node_text_content(
         };
         node.text = markdown_lines
             .get(start_line..end_line)
-            .map(|slice| slice.join("\n").trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|slice| slice.join("\n").trim().to_string());
     }
 
     all_nodes

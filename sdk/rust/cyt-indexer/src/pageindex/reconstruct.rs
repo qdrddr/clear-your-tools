@@ -334,12 +334,11 @@ fn node_has_selected_chunks(
 fn ordered_chunk_ids_for_node(obj: &serde_json::Map<String, Value>) -> Vec<u32> {
     obj.get("chunks")
         .and_then(|v| v.as_array())
-        .map(|arr| {
+        .map_or_default(|arr| {
             arr.iter()
                 .map(|chunk| chunk_id_from_value(chunk.as_object().and_then(|o| o.get("chunk_id"))))
                 .collect()
         })
-        .unwrap_or_default()
 }
 
 fn resolve_chunk_body(index: &SkillsIndex, _doc_id: &str, chunk_id: u32) -> String {
@@ -528,8 +527,7 @@ fn resolve_node_header(
 
     node.get("title")
         .and_then(|v| v.as_str())
-        .map(|title| format!("# {title}"))
-        .unwrap_or_default()
+        .map_or_default(|title| format!("# {title}"))
 }
 
 fn resolve_node_body(
@@ -548,8 +546,7 @@ fn resolve_node_body(
     index
         .files
         .get(&rel)
-        .map(|raw| strip_decomposed_frontmatter(raw))
-        .unwrap_or_default()
+        .map_or_default(|raw| strip_decomposed_frontmatter(raw))
 }
 
 fn resolve_frontmatter(doc: &SkillDocument) -> Option<String> {
