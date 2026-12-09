@@ -27,6 +27,9 @@ REGISTRY_SNAPSHOT_FILE = REGISTRY_SNAPSHOT_DIR / "registrations.json"
 
 _registry_lock = threading.Lock()
 _registrations: dict[tuple[str, str, str, str], _CatalogRegistration] = {}
+_hydrate_threads_lock = threading.Lock()
+_hydrate_threads: set[threading.Thread] = set()
+DEFAULT_HYDRATE_JOIN_SECONDS = 35.0
 
 
 class RegisterStatus(StrEnum):
@@ -219,6 +222,7 @@ def _remove_entry(key: tuple[str, str, str, str], *, instance_id: str | None = N
                     _write_registry_snapshot_file(payload)
                 except OSError as exc:
                     logger.warning("catalog registry snapshot write failed: %s", exc)
+    wait_for_pending_catalog_hydrations()
     return True
 
 
@@ -492,6 +496,29 @@ def _hydrate_hook_caches_from_registration(
         logger.warning("hook cache hydration after catalog register failed: %s", exc)
 
 
+def wait_for_pending_catalog_hydrations(*, timeout: float = DEFAULT_HYDRATE_JOIN_SECONDS) -> None:
+    """Join in-flight async catalog hydrations (pytest teardown and deregister paths)."""
+    deadline = time.monotonic() + max(0.0, timeout)
+    while time.monotonic() < deadline:
+        with _hydrate_threads_lock:
+            pending = [thread for thread in _hydrate_threads if thread.is_alive()]
+        if not pending:
+            return
+        for thread in pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            thread.join(timeout=min(0.25, remaining))
+    with _hydrate_threads_lock:
+        still_alive = sum(1 for thread in _hydrate_threads if thread.is_alive())
+    if still_alive:
+        logger.warning(
+            "catalog registry hydrate: %d background thread(s) still running after %.1fs",
+            still_alive,
+            timeout,
+        )
+
+
 def _schedule_hydrate_hook_caches_from_registration(
     tools: list[dict[str, Any]],
     *,
@@ -501,12 +528,25 @@ def _schedule_hydrate_hook_caches_from_registration(
     """Run hook cache hydration off the catalog register HTTP request thread."""
     if not tools:
         return
+
+    def _run_hydrate() -> None:
+        try:
+            _hydrate_hook_caches_from_registration(
+                tools,
+                agent=agent,
+                workspace_root=workspace_root,
+            )
+        finally:
+            with _hydrate_threads_lock:
+                _hydrate_threads.discard(thread)
+
     thread = threading.Thread(
-        target=_hydrate_hook_caches_from_registration,
-        kwargs={"tools": tools, "agent": agent, "workspace_root": workspace_root},
+        target=_run_hydrate,
         name="cyt-catalog-register-hydrate",
         daemon=True,
     )
+    with _hydrate_threads_lock:
+        _hydrate_threads.add(thread)
     thread.start()
 
 
@@ -676,6 +716,7 @@ def _sync_live_registrations_from_daemon() -> int:
 
 def hydrate_catalog_registry_for_read() -> int:
     """Load stale disk snapshot, then overlay live hook-daemon registrations."""
+    wait_for_pending_catalog_hydrations()
     loaded = load_catalog_registry_from_disk(mark_stale=True)
     live = _sync_live_registrations_from_daemon()
     return loaded + live

@@ -48,9 +48,10 @@ jobs:
           - runner: macos-latest
             target: aarch64-apple-darwin
             goarch: arm64
-          - runner: macos-latest
-            target: x86_64-apple-darwin
-            goarch: amd64
+          # Intel macOS CI disabled — Apple Silicon (arm64) only.
+          # - runner: macos-latest
+          #   target: x86_64-apple-darwin
+          #   goarch: amd64
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             goarch: amd64

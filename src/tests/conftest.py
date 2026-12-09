@@ -683,6 +683,9 @@ def _isolate_hook_catalog_state(
     )
 
     def _clear_all_hook_catalog_state() -> None:
+        from cyt.hook.catalog_registry import wait_for_pending_catalog_hydrations
+
+        wait_for_pending_catalog_hydrations()
         clear_cloudflare_catalog_cache()
         clear_cyt_mcp_catalog_cache()
         clear_executor_catalog_cache()

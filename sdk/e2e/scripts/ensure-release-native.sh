@@ -16,7 +16,9 @@ fi
 echo "Ensuring release native artifacts for ${VERSION} (${TRIPLET})" >&2
 (
 	cd "${GO_SDK}"
-	CYT_RELEASE_VERSION="${VERSION}" go run ./cmd/cyt-native-ensure -version "${VERSION}"
+	# E2E copies the shared library into staging target/release for C CMake and LD_LIBRARY_PATH.
+	# cyt-native-ensure defaults to static-only on Linux/macOS (Go cgo); -shared keeps .so/.dylib in cache and native/.
+	CYT_RELEASE_VERSION="${VERSION}" go run ./cmd/cyt-native-ensure -version "${VERSION}" -shared
 )
 
 native_dir="${GO_SDK}/native/${TRIPLET}"

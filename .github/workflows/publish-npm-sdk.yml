@@ -122,8 +122,9 @@ jobs:
             cross: true
           - os: macos-latest
             target: aarch64-apple-darwin
-          - os: macos-latest
-            target: x86_64-apple-darwin
+          # Intel macOS CI disabled — Apple Silicon (arm64) only.
+          # - os: macos-latest
+          #   target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
           - os: windows-11-arm
@@ -367,8 +368,8 @@ jobs:
           done < <(find artifacts -name '*.node' -print0)
           rm -rf artifacts
           mapfile -t nodes < <(find . -maxdepth 1 -name 'cyt-indexer-sdk.*.node' -print | sort)
-          # linux x64/arm64 gnu + musl, darwin x64/arm64, win32 x64/arm64
-          expected=8
+          # linux x64/arm64 gnu + musl, darwin arm64, win32 x64/arm64 (darwin x64 CI disabled)
+          expected=7
           if [ "${#nodes[@]}" -ne "${expected}" ]; then
             echo "::error::Expected ${expected} platform .node files in package root, found ${#nodes[@]}"
             printf '%s\n' "${nodes[@]}"

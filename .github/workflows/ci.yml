@@ -171,7 +171,7 @@ jobs:
             label: Windows arm64
             experimental: true
           # Intel macOS is not listed: the cryptography dev override has no
-          # macosx x86_64 wheel. sdk-c-go.yml still cross-builds the x86_64-apple-darwin SDK.
+          # macosx x86_64 wheel; x86_64-apple-darwin publish/sdk legs are commented out in workflows.
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
