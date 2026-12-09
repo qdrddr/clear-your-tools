@@ -621,13 +621,12 @@ pub fn batch_reconstruct_skill_matches(groups: &[Value]) -> Result<Vec<Value>, S
         let id_specs: Vec<String> = obj
             .get("id_specs")
             .and_then(Value::as_array)
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(Value::as_str)
                     .map(str::to_string)
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         if let Some(item) = reconstruct_group_match(
             entry_dir,
             doc_id,
@@ -683,7 +682,7 @@ pub fn greedy_select_skill_items(
             continue;
         }
         let score = obj.get("score").and_then(Value::as_f64).unwrap_or(0.0);
-        let key = (file_path.clone(), item_id.clone());
+        let key = (file_path, item_id);
         let replace = best_by_key
             .get(&key)
             .and_then(Value::as_object)
@@ -808,7 +807,7 @@ pub fn greedy_select_skill_items(
         if passed {
             selected.push(row);
             rows_by_doc.insert(doc_key.clone(), trial_doc_rows);
-            match_by_doc.insert(doc_key, trial_doc_match.clone());
+            match_by_doc.insert(doc_key, trial_doc_match);
             best_matches = trial_matches;
         }
     }

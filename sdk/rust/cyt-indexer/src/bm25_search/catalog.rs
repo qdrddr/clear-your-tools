@@ -93,15 +93,13 @@ pub fn collect_catalog_documents(data: &Value) -> Vec<CatalogDocument> {
                 continue;
             };
             let text = if list_key == "json" {
-                obj.get("content")
-                    .map(|c| {
-                        if c.is_string() {
-                            c.as_str().unwrap_or("").to_string()
-                        } else {
-                            c.to_string()
-                        }
-                    })
-                    .unwrap_or_default()
+                obj.get("content").map_or_default(|c| {
+                    if c.is_string() {
+                        c.as_str().unwrap_or("").to_string()
+                    } else {
+                        c.to_string()
+                    }
+                })
             } else {
                 obj.get("content")
                     .and_then(Value::as_str)
