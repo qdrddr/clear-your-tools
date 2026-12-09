@@ -1,6 +1,6 @@
 [package]
 name = "cyt-indexer"
-version = "2.17.6"
+version = "2.18.0"
 edition = "2024"
 authors = ["Damien Berezenko"]
 description = "Tool schema decomposition and catalog indexing for MCP tool gating"
