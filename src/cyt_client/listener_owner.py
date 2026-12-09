@@ -220,7 +220,8 @@ def _windows_process_user_sid(pid: int | None) -> str | None:
     from ctypes import wintypes
 
     win_dll: Callable[..., ctypes.CDLL] | None = getattr(ctypes, "WinDLL", None)
-    if win_dll is None:
+    get_last_error: Callable[[], int] | None = getattr(ctypes, "get_last_error", None)
+    if win_dll is None or get_last_error is None:
         return None
     kernel32 = win_dll("kernel32", use_last_error=True)
     advapi32 = win_dll("advapi32", use_last_error=True)
@@ -244,7 +245,7 @@ def _windows_process_user_sid(pid: int | None) -> str | None:
     advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
 
     def fail() -> None:
-        if ctypes.get_last_error() == _ERROR_ACCESS_DENIED:
+        if get_last_error() == _ERROR_ACCESS_DENIED:
             raise PermissionError(_ERROR_ACCESS_DENIED, "process belongs to another user")
 
     if pid is None:

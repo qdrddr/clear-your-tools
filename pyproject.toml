@@ -308,7 +308,9 @@ filterwarnings = [
     "ignore:.*Use BaseMetaSerializer.*:DeprecationWarning",
     "ignore:.*Using `@model_validator` with mode='after' on a classmethod is deprecated.*:pydantic.warnings.PydanticDeprecatedSince212",
 ]
-addopts = "-q -m 'not integration and not paid and not qa and not runtime'"
+# 180s per test: launch/hook integration tests often ~32s call; full prek-loop runs this after many hooks (loaded machine).
+addopts = "-q -m 'not integration and not paid and not qa and not runtime' --timeout=180"
+timeout_method = "thread"
 asyncio_mode = "auto"
 # Keep the pre-1.5 behaviour explicitly (pytest-asyncio 1.5 deprecates leaving it unset).
 asyncio_default_fixture_loop_scope = "fixture-scope"
@@ -337,6 +339,8 @@ ignore-words-list = [
     "implementors",
     # Python async-generator method (AsyncGenerator.asend) in cyt_mcp/oauth.py
     "asend",
+    # Clojure / weave merge driver extension (*.edn in .gitattributes)
+    "edn",
 ]
 # Localized (German) Windows netstat output used as a parser fixture in
 # src/tests/unit/test_xplat_process.py (mirrored in typos.toml extend-ignore-re).
