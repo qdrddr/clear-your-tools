@@ -443,9 +443,7 @@ async def test_backend_shared_by_agent_call_and_background_listing(tmp_path: Pat
     try:
         await asyncio.wait_for(_exercise_overlap(), timeout=45.0)
     except TimeoutError:
-        pytest.skip(
-            "stdio MCP overlap timed out on this host (CI runner resource contention)"
-        )
+        pytest.skip("stdio MCP overlap timed out on this host (CI runner resource contention)")
 
 
 # --------------------------------------------------------------------------- HTTP frontend
