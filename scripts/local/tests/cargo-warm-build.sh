@@ -12,6 +12,18 @@ CARGO_TOML="${ROOT}/sdk/rust/cyt-indexer/Cargo.toml"
 # shellcheck source=scripts/lib/chunk-worktree.sh
 source "${ROOT}/scripts/lib/chunk-worktree.sh"
 
+_cyt_indexer_package_version() {
+	grep -m1 '^version = ' "${CARGO_TOML}" | sed -E 's/^version = "([^"]+)".*/\1/'
+}
+
+WARM_VERSION_STAMP="${ROOT}/target/.cyt-indexer-warm-version"
+mkdir -p "${ROOT}/target"
+_cyt_warm_version="$(_cyt_indexer_package_version)"
+if [[ -f "${WARM_VERSION_STAMP}" ]] && [[ "$(<"${WARM_VERSION_STAMP}")" != "${_cyt_warm_version}" ]]; then
+	chunk_cargo_locked "${ROOT}" clean -p cyt-indexer
+fi
+printf '%s' "${_cyt_warm_version}" >"${WARM_VERSION_STAMP}"
+
 mapfile -t unit_tests < <(
 	grep -E '^name = "unit_' "${CARGO_TOML}" | sed -E 's/^name = "(.+)"$/\1/'
 )

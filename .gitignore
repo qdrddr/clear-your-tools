@@ -198,4 +198,5 @@ debug-*.log
 hook-spawn-stderr.log
 prek-loop-output*.txt
 *.tmp.txt
+.grok/
 skills-lock.json

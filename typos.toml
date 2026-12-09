@@ -13,6 +13,8 @@ Provices = "Provices"
 # Porter-stem example in context-mode_ctx_search MCP tool description (catalog fixtures)
 cach = "cach"
 implementors = "implementors"
+# Clojure / weave merge driver extension in .gitattributes (*.edn).
+edn = "edn"
 
 [default]
 # Localized (German) Windows netstat output used as a parser fixture in

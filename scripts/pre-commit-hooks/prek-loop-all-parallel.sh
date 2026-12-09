@@ -24,7 +24,9 @@ PREK_LOOP="${SCRIPT_DIR}/prek-loop.sh"
 HELPERS="${ROOT}/scripts/local/dev/helpers.sh"
 
 MODE=full
-FORWARD_ARGS=(--one-run --no-git-add --git-add none)
+# Child loops get --git-add none from each parallel orchestrator; do not pass none here
+# (rust/py parallel only accept orchestrator|group for their own --git-add).
+FORWARD_ARGS=(--one-run --no-git-add)
 USE_XDIST=false
 GATE_SHORT=false
 

@@ -21,6 +21,27 @@ _cyt_prek_descendant_pids() {
 	done
 }
 
+# Terminate a hook runner and its descendants (pytest, cargo, prek children).
+_cyt_prek_kill_process_tree() {
+	local root_pid="${1:-}"
+	local -a pids=()
+	local pid
+
+	[[ -n ${root_pid} ]] || return 0
+	kill -0 "${root_pid}" 2>/dev/null || return 0
+
+	mapfile -t pids < <(_cyt_prek_descendant_pids "${root_pid}")
+	for pid in "${pids[@]}"; do
+		kill -TERM "${pid}" 2>/dev/null || true
+	done
+	kill -TERM "${root_pid}" 2>/dev/null || true
+	sleep 0.2
+	for pid in "${pids[@]}"; do
+		kill -KILL "${pid}" 2>/dev/null || true
+	done
+	kill -KILL "${root_pid}" 2>/dev/null || true
+}
+
 _cyt_prek_pytest_progress_from_log() {
 	local log_file="$1"
 	local -n _out_lines="$2"

@@ -36,6 +36,15 @@ if [[ "${CYT_PYTEST_XDIST:-}" == 1 ]]; then
 	PYTEST_XDIST_ARGS=(-n "${_xdist_workers}")
 fi
 
+PYTEST_BASETEMP_ARGS=()
+if [[ -n ${CYT_PREK_LOOP_LOCK_KEY:-} ]]; then
+	# Outside the git tree: basetemp under target/ makes tmp_path resolve as the cyt repo.
+	_pytest_lock_key="${CYT_PREK_LOOP_LOCK_KEY//\//_}"
+	_pytest_basetemp="${TMPDIR:-/tmp}/cyt-pytest-${_pytest_lock_key}"
+	mkdir -p "${_pytest_basetemp}"
+	PYTEST_BASETEMP_ARGS=(--basetemp "${_pytest_basetemp}")
+fi
+
 ensure_native_import() {
 	if uv run python -c "import cyt_indexer._native" 2>/dev/null; then
 		return 0
@@ -54,7 +63,8 @@ _run_unit_pytest() {
 		--ignore=src/tests/integration \
 		-m "not integration and not paid and not gherkin and not qa and not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
-		"${PYTEST_XDIST_ARGS[@]}"
+		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}"
 }
 
 ensure_native_import
@@ -68,6 +78,7 @@ unit)
 		-m "not integration and not paid and not gherkin and not qa and not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 unit-shard)
@@ -85,6 +96,7 @@ gherkin-unit)
 		-m "gherkin and not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 quality_metrics)
@@ -94,6 +106,7 @@ quality_metrics)
 		-m "not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 coverage)
@@ -103,6 +116,7 @@ coverage)
 		-m "not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 mutation)
@@ -112,6 +126,7 @@ mutation)
 		-m "not runtime" \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 qa)
@@ -121,6 +136,7 @@ qa)
 		--run-qa \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 runtime)
@@ -130,6 +146,7 @@ runtime)
 		--run-runtime \
 		"${PYTEST_VERBOSE_ARGS[@]}" \
 		"${PYTEST_XDIST_ARGS[@]}" \
+		"${PYTEST_BASETEMP_ARGS[@]}" \
 		"${@:2}"
 	;;
 *)

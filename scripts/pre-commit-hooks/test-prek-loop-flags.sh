@@ -221,6 +221,38 @@ PY
 assert_contains "${py_hooks}" "has_unit= True" "py group keeps single pytest-unit hook"
 assert_contains "${py_hooks}" "has_shard= False" "py group excludes shard hooks"
 
+echo "==> serial full prek list drops shard and runtime hooks"
+serial_prune="$(
+	cd "${ROOT}" && uv run python - <<'PY'
+import subprocess
+
+raw = subprocess.check_output(["uv", "run", "prek", "list"], text=True).splitlines()
+hooks = []
+for line in raw:
+    line = line.strip().lstrip(".:")
+    if line:
+        hooks.append(line)
+skip_py = "pytest-unit" in hooks
+skip_cargo = "cargo-test-unit" in hooks
+pruned = []
+for h in hooks:
+    if skip_py and h.startswith("pytest-unit-shard-"):
+        continue
+    if skip_cargo and h.startswith("cargo-test-unit-shard-"):
+        continue
+    if h == "pytest-runtime":
+        continue
+    pruned.append(h)
+print("has_py_shard=", any(h.startswith("pytest-unit-shard-") for h in pruned))
+print("has_cargo_shard=", any(h.startswith("cargo-test-unit-shard-") for h in pruned))
+print("has_runtime=", "pytest-runtime" in pruned)
+print("dropped=", len(hooks) - len(pruned))
+PY
+)"
+assert_contains "${serial_prune}" "has_py_shard= False" "serial list omits pytest unit shards"
+assert_contains "${serial_prune}" "has_cargo_shard= False" "serial list omits cargo unit shards"
+assert_contains "${serial_prune}" "has_runtime= False" "serial list omits pytest-runtime without --runtime"
+
 echo "==> pytest-unit-shard partitions without overlap"
 shard_audit="$(
 	cd "${ROOT}" && uv run python - <<'PY'

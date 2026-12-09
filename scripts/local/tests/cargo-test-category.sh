@@ -34,18 +34,34 @@ _maybe_heal_cargo_lock() {
 
 _find_test_executable() {
 	local test_name="$1"
-	local candidate="" path mtime=0 newest=0
+	local candidate="" path mtime=0 newest=0 search_root
 
-	# Cargo test binaries are extensionless (e.g. unit_foo-deadbeef). Incremental
-	# artifacts share the prefix but include dots (.rcgu.o, .d, …); never run those.
-	while IFS= read -r path; do
-		[[ -x ${path} ]] || continue
-		mtime="$(stat -f '%m' "${path}" 2>/dev/null || stat -c '%Y' "${path}" 2>/dev/null || echo 0)"
+	_consider() {
+		local maybe="$1"
+		[[ -x ${maybe} ]] || return 0
+		mtime="$(stat -f '%m' "${maybe}" 2>/dev/null || stat -c '%Y' "${maybe}" 2>/dev/null || echo 0)"
 		if ((mtime >= newest)); then
 			newest=${mtime}
-			candidate=${path}
+			candidate=${maybe}
 		fi
-	done < <(find "${ROOT}/target/debug/deps" -maxdepth 1 -type f -name "${test_name}-*" ! -name '*.*' 2>/dev/null)
+	}
+
+	# Prefer OUT_DIR test binaries (build.rs / linked tests); deps/ may hold stale artifacts.
+	for search_root in \
+		"${ROOT}/target/debug/build/cyt-indexer" \
+		"${ROOT}/target/debug/build" \
+		"${ROOT}/target/debug/deps"; do
+		[[ -d ${search_root} ]] || continue
+		while IFS= read -r path; do
+			_consider "${path}"
+		done < <(
+			if [[ ${search_root} == *'/deps' ]]; then
+				find "${search_root}" -maxdepth 1 -type f -name "${test_name}-*" ! -name '*.*' 2>/dev/null
+			else
+				find "${search_root}" -type f -path "*/out/${test_name}-*" ! -name '*.*' 2>/dev/null
+			fi
+		)
+	done
 
 	[[ -n ${candidate} ]] || return 1
 	printf '%s\n' "${candidate}"

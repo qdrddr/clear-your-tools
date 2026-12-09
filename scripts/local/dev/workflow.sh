@@ -364,6 +364,11 @@ PY
 		;;
 	all)
 		require_repo_root
+		if [[ -z "${CYT_LOCAL_DEV_SHORT:-}" && "${CYT_WORKFLOW_SERIAL:-}" != 1 ]]; then
+			info "parallel gate (rust → SDK C/Go/TS → Python); often 30–60+ min on a warm tree."
+			info "progress: tail -f target/.prek-parallel-logs/timings.log  # updates only during parallel rust/py orchestrators"
+			info "do not run scripts/pre-commit-hooks/prek-loop.sh -g _all at the same time (shared hook locks)."
+		fi
 		cyt_run_all
 		if [[ -n "${CYT_RUN_RUNTIME_TESTS:-}" ]]; then
 			cyt_test_app_runtime

@@ -259,8 +259,18 @@ _cyt_prek_rust_consolidate_failures_log() {
 	_cyt_prek_parallel_consolidate_failures_log "${FAILURES_LOG}" "${TIMINGS_LOG}" "${LOG_DIR}"
 }
 
+_cyt_prek_rust_kill_jobs() {
+	local i pid
+	for i in "${!PARALLEL_PIDS[@]}"; do
+		pid="${PARALLEL_PIDS[$i]}"
+		[[ -n ${pid} ]] || continue
+		_cyt_prek_kill_process_tree "${pid}"
+	done
+}
+
 _cyt_prek_rust_on_exit() {
 	local exit_code=$?
+	_cyt_prek_rust_kill_jobs
 	_cyt_prek_stop_progress_watchers
 	_cyt_prek_rust_consolidate_failures_log
 	if ((exit_code != 0)) && [[ -s ${FAILURES_LOG} ]]; then
@@ -268,6 +278,14 @@ _cyt_prek_rust_on_exit() {
 	fi
 	_cyt_prek_rust_finish_staging
 	exit "${exit_code}"
+}
+
+_cyt_prek_rust_on_interrupt() {
+	_cyt_prek_rust_kill_jobs
+	_cyt_prek_stop_progress_watchers
+	_cyt_prek_rust_finish_staging
+	echo "Interrupted." >&2
+	exit 130
 }
 
 _cyt_prek_rust_record_timing() {
@@ -324,7 +342,8 @@ _run_group() {
 	else
 		echo "==> prek-loop -g ${group} (log: ${log})"
 		set +o pipefail
-		_cyt_prek_rust_invoke_loop "${group}" 2>&1 | tee "${log}" || exit_code=$?
+		_cyt_prek_rust_invoke_loop "${group}" 2>&1 | tee "${log}"
+		exit_code=${PIPESTATUS[0]}
 		set -o pipefail
 	fi
 	finished=$(date +%s)
@@ -451,6 +470,7 @@ export PREK_GIT_STAGE_LOCK_PATH="${ROOT}/target/.prek-git-stage.lock.d"
 export PREK_HOOK_LOCK_MAX_WAIT=720000
 export CYT_DEFER_HEAL_CARGO_LOCK=1
 trap '_cyt_prek_rust_on_exit' EXIT
+trap '_cyt_prek_rust_on_interrupt' INT TERM
 _cyt_prek_rust_init_logs
 PARALLEL_RUN_START=$(date +%s)
 _cyt_prek_rust_resolve_unit_shards

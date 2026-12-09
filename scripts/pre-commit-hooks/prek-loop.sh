@@ -7,6 +7,8 @@
 # Without --short, each hook prints a one-line Passed/Failed summary; details on failure only.
 # Hook output streams live (cargo test hooks 87–94 can take many minutes each).
 # With --short, passing hooks are silent unless they fail (CYT_LOCAL_DEV_SHORT=1 for workflow.sh).
+# Pytest hooks still emit stderr heartbeats every PREK_PROGRESS_HEARTBEAT_SECS (--short avoids buffering the full suite).
+# Full serial --one-run runs every prek hook id once (shards omitted when whole-unit hooks are present).
 # Groups are optional; see scripts/pre-commit-hooks/prek-hook-groups.yaml:
 #   py, py-dev, py-sync, py-lint, py-test-*, py-build, py-smoke,
 #   rust, rust-dev, rust-sync, rust-lint, rust-header, rust-test-*, rust-build, go, c, ts, uni
@@ -166,8 +168,8 @@ source "${SCRIPT_DIR}/prek-progress.sh"
 PREK_LOCK_BASE="${ROOT}/target/.prek-loop.lock.d"
 PREK_HOOK_LOCK_BASE="${ROOT}/target/.prek-hook.lock.d"
 PREK_GIT_STAGE_LOCK_PATH="${ROOT}/target/.prek-git-stage.lock.d"
-# Long wait: a hook may block on another group's cargo test / maturin-develop.
-PREK_HOOK_LOCK_MAX_WAIT=720000
+# Hook lock wait (iterations × 50ms). Parallel orchestrators override with a larger value.
+PREK_HOOK_LOCK_MAX_WAIT="${PREK_HOOK_LOCK_MAX_WAIT:-12000}"
 # Shorter wait: duplicate same group key in another terminal.
 PREK_LOOP_DUP_MAX_WAIT=14400
 # Print lock-wait heartbeats so duplicate group runs do not look hung.
@@ -452,7 +454,42 @@ resolve_hooks() {
 	fi
 }
 
+# prek list registers parallel shard hooks and manual runtime smoke; trim for serial loops.
+_cyt_prek_prune_serial_hook_list() {
+	local -a pruned=()
+	local hook
+	local skip_pytest_shards=false skip_cargo_shards=false
+	local dropped_shards=0 dropped_runtime=0
+
+	for hook in "${HOOKS[@]}"; do
+		[[ ${hook} == pytest-unit ]] && skip_pytest_shards=true
+		[[ ${hook} == cargo-test-unit ]] && skip_cargo_shards=true
+	done
+
+	for hook in "${HOOKS[@]}"; do
+		if $skip_pytest_shards && [[ ${hook} == pytest-unit-shard-* ]]; then
+			dropped_shards=$((dropped_shards + 1))
+			continue
+		fi
+		if $skip_cargo_shards && [[ ${hook} == cargo-test-unit-shard-* ]]; then
+			dropped_shards=$((dropped_shards + 1))
+			continue
+		fi
+		if ! $RUN_RUNTIME && [[ ${hook} == pytest-runtime ]]; then
+			dropped_runtime=$((dropped_runtime + 1))
+			continue
+		fi
+		pruned+=("${hook}")
+	done
+
+	if ((dropped_shards > 0 || dropped_runtime > 0)) && ! $SHORT; then
+		_cyt_prek_echo_err "Serial prek loop: omitting ${dropped_shards} shard hook(s) (covered by cargo-test-unit / pytest-unit; use *-parallel.sh for sharded runs) and ${dropped_runtime} runtime hook(s) (pass --runtime to include)."
+	fi
+	HOOKS=("${pruned[@]}")
+}
+
 resolve_hooks
+_cyt_prek_prune_serial_hook_list
 
 _cyt_prek_resolve_from_ref
 
@@ -468,8 +505,26 @@ PREK_LOOP_LOCK_KEY="$(_cyt_prek_loop_lock_key)"
 _cyt_prek_loop_lock "${PREK_LOOP_LOCK_KEY}"
 printf '%s\n' "${HOOKS[@]}" >"${PREK_LOOP_LOCK_DIR}/hooks"
 
-trap '_cyt_prek_stop_progress_watchers; _cyt_prek_hook_unlock; _cyt_prek_git_stage_unlock; _cyt_prek_loop_unlock' EXIT
-trap '_cyt_prek_stop_progress_watchers; _cyt_prek_hook_unlock; _cyt_prek_git_stage_unlock; _cyt_prek_loop_unlock; echo; _cyt_prek_echo "Interrupted."; exit 130' INT TERM
+PREK_ACTIVE_RUNNER_PID=""
+
+_cyt_prek_loop_on_exit() {
+	_cyt_prek_stop_progress_watchers
+	_cyt_prek_kill_process_tree "${PREK_ACTIVE_RUNNER_PID:-}"
+	PREK_ACTIVE_RUNNER_PID=""
+	_cyt_prek_hook_unlock
+	_cyt_prek_git_stage_unlock
+	_cyt_prek_loop_unlock
+}
+
+_cyt_prek_loop_on_interrupt() {
+	_cyt_prek_loop_on_exit
+	echo
+	_cyt_prek_echo "Interrupted."
+	exit 130
+}
+
+trap '_cyt_prek_loop_on_exit' EXIT
+trap '_cyt_prek_loop_on_interrupt' INT TERM
 
 if ! $SHORT; then
 	mapfile -t _prek_other_loops < <(_cyt_prek_active_loop_lock_names "${PREK_LOCK_BASE}")
@@ -598,12 +653,23 @@ _run_hook_capture_progress() {
 	local label="$1"
 	shift
 	local tmp output exit_code=0 runner_pid
+	local quiet_stdout=false
+
+	if [[ ${PREK_PROGRESS_QUIET_STDOUT:-} == 1 || ${PREK_PROGRESS_QUIET_STDOUT:-} == true ]]; then
+		quiet_stdout=true
+	fi
 
 	# Do not wrap this function in $(...) — that captures stdout and hides live pytest lines.
 	tmp="$(mktemp "${TMPDIR:-/tmp}/prek-hook.${label}.XXXXXX")"
 	(
 		set +o pipefail
-		if command -v stdbuf >/dev/null 2>&1; then
+		if $quiet_stdout; then
+			if command -v stdbuf >/dev/null 2>&1; then
+				stdbuf -oL -eL "$@" 2>&1 | stdbuf -oL -eL tee "${tmp}" >/dev/null
+			else
+				"$@" 2>&1 | tee "${tmp}" >/dev/null
+			fi
+		elif command -v stdbuf >/dev/null 2>&1; then
 			stdbuf -oL -eL "$@" 2>&1 | stdbuf -oL -eL tee "${tmp}"
 		else
 			"$@" 2>&1 | tee "${tmp}"
@@ -611,9 +677,11 @@ _run_hook_capture_progress() {
 		exit "${PIPESTATUS[0]}"
 	) &
 	runner_pid=$!
+	PREK_ACTIVE_RUNNER_PID="${runner_pid}"
 	_cyt_prek_start_progress_watcher "${label}" "${runner_pid}" "" "progress" "${tmp}"
 	wait "${runner_pid}" || exit_code=$?
 	_cyt_prek_stop_progress_watchers
+	PREK_ACTIVE_RUNNER_PID=""
 	output="$(cat "${tmp}")"
 	rm -f "${tmp}"
 	PREK_HOOK_STREAMED=true
@@ -631,15 +699,22 @@ run_hook() {
 	fi
 
 	if [[ "${hook}" == pytest-* ]]; then
-		if $SHORT; then
-			:
-		elif _cyt_prek_pytest_direct_cmd "${hook}" >/dev/null; then
+		if _cyt_prek_pytest_direct_cmd "${hook}" >/dev/null; then
 			local pytest_cmd=""
 			pytest_cmd="$(_cyt_prek_pytest_direct_cmd "${hook}")"
-			_cyt_prek_pytest_verbose_env
-			_cyt_prek_echo_err "$(_cyt_prek_pytest_hook_summary "${hook}" "${ROOT}")"
-			_cyt_prek_echo_err "[progress] heartbeats every ${PREK_PROGRESS_HEARTBEAT_SECS}s list completed tests."
+			if $SHORT; then
+				PREK_PROGRESS_QUIET_STDOUT=true
+				if [[ -z ${CYT_PREK_QUIET_LOOP:-} ]]; then
+					_cyt_prek_echo_err "[progress] ${hook} running (stderr heartbeat every ${PREK_PROGRESS_HEARTBEAT_SECS}s; suite may take 10–60+ min)."
+				fi
+			else
+				unset PREK_PROGRESS_QUIET_STDOUT
+				_cyt_prek_pytest_verbose_env
+				_cyt_prek_echo_err "$(_cyt_prek_pytest_hook_summary "${hook}" "${ROOT}")"
+				_cyt_prek_echo_err "[progress] heartbeats every ${PREK_PROGRESS_HEARTBEAT_SECS}s list completed tests."
+			fi
 			_run_hook_capture_progress "${hook}" bash -c "cd \"${ROOT}\" && ${pytest_cmd}" || exit_code=$?
+			unset PREK_PROGRESS_QUIET_STDOUT
 			output="${LAST_HOOK_RAW_OUTPUT}"
 			if ((exit_code == 0)); then
 				PREK_STATUSES="Passed"
@@ -649,7 +724,7 @@ run_hook() {
 			PREK_DETAILS="${output}"
 			_cyt_prek_hook_unlock
 			return "${exit_code}"
-		else
+		elif ! $SHORT; then
 			_cyt_prek_echo_err "Note: ${hook} may take several minutes."
 		fi
 	fi

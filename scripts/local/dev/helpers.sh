@@ -616,8 +616,9 @@ if [[ -z "${CYT_LOCAL_DEV_LIB_SOURCED:-}" ]]; then
 		require_cmd rustc
 		cd "${CYT_REPO_ROOT}" || die "cd failed"
 		local triplet
-		mapfile -t cmake_generator_args < <(cyt_cmake_generator_args "${triplet}")
 		triplet="$(rustc -vV | sed -n 's/^host: //p')"
+		[[ -n ${triplet} ]] || die "rustc host triplet not found (rustc -vV)"
+		mapfile -t cmake_generator_args < <(cyt_cmake_generator_args "${triplet}")
 		info "build C FFI (sdk/c, ${triplet})"
 		cyt_run env -u CARGO_TARGET_DIR bash sdk/c/scripts/build-c-lib.sh --target "${triplet}" --no-sync-header
 		info "cmake configure + build"

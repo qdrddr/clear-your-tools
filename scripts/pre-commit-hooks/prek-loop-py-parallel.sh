@@ -241,6 +241,15 @@ _cyt_prek_parallel_stop_watchers() {
 	_cyt_prek_stop_progress_watchers
 }
 
+_cyt_prek_parallel_kill_jobs() {
+	local i pid
+	for i in "${!PARALLEL_PIDS[@]}"; do
+		pid="${PARALLEL_PIDS[$i]}"
+		[[ -n ${pid} ]] || continue
+		_cyt_prek_kill_process_tree "${pid}"
+	done
+}
+
 _cyt_prek_parallel_init_failures_log() {
 	mkdir -p "${LOG_DIR}"
 	: >"${FAILURES_LOG}"
@@ -277,7 +286,8 @@ _run_group() {
 	fi
 	echo "==> prek-loop -g ${group} (log: ${log})"
 	set +o pipefail
-	_cyt_prek_parallel_invoke_loop "${group}" 2>&1 | tee "${log}" || exit_code=$?
+	_cyt_prek_parallel_invoke_loop "${group}" 2>&1 | tee "${log}"
+	exit_code=${PIPESTATUS[0]}
 	set -o pipefail
 	finished=$(date +%s)
 	elapsed=$((finished - started))
@@ -405,7 +415,20 @@ _cyt_prek_parallel_wait_jobs() {
 cd "${ROOT}"
 export PREK_GIT_STAGE_LOCK_PATH="${ROOT}/target/.prek-git-stage.lock.d"
 export PREK_HOOK_LOCK_MAX_WAIT=720000
-trap '_cyt_prek_parallel_stop_watchers; _cyt_prek_parallel_finish_staging' EXIT
+_cyt_prek_parallel_on_exit() {
+	_cyt_prek_parallel_kill_jobs
+	_cyt_prek_parallel_stop_watchers
+	_cyt_prek_parallel_finish_staging
+}
+
+_cyt_prek_parallel_on_interrupt() {
+	_cyt_prek_parallel_on_exit
+	echo "Interrupted." >&2
+	exit 130
+}
+
+trap '_cyt_prek_parallel_on_exit' EXIT
+trap '_cyt_prek_parallel_on_interrupt' INT TERM
 _cyt_prek_parallel_init_failures_log
 PARALLEL_RUN_START=$(date +%s)
 _cyt_prek_parallel_resolve_unit_shards
