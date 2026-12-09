@@ -53,13 +53,12 @@ fn find_split_section_chunk_ids(
         let chunk_ids = obj
             .get("chunks")
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_else(Vec::new, |arr| {
                 arr.iter()
                     .filter_map(|chunk| chunk.get("chunk_id").and_then(serde_json::Value::as_u64))
                     .filter_map(|id| u32::try_from(id).ok())
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         return Ok((node_id, chunk_ids));
     }
     Err("missing target section node".to_string())
@@ -114,7 +113,7 @@ fn in_memory_build_and_retrieve() -> Result<(), String> {
     let arr = content
         .as_array()
         .ok_or_else(|| "expected content array".to_string())?;
-    assert!(!arr.is_empty());
+    assert_ne!(arr.len(), 0);
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }
@@ -143,7 +142,7 @@ fn write_reconstruct_and_retrieve_via_cli_flow() -> Result<(), String> {
     let arr = content
         .as_array()
         .ok_or_else(|| "expected content array".to_string())?;
-    assert!(!arr.is_empty());
+    assert_ne!(arr.len(), 0);
     let _ = fs::remove_dir_all(&tmp);
     Ok(())
 }

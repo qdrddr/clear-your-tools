@@ -269,7 +269,7 @@ fn apply_frontmatter_gate(
     let excluded: HashSet<(String, String)> = trace
         .get("rows")
         .and_then(Value::as_array)
-        .map(|rows| {
+        .map_or_default(|rows| {
             rows.iter()
                 .filter_map(|row| {
                     let obj = row.as_object()?;
@@ -282,8 +282,7 @@ fn apply_frontmatter_gate(
                     ))
                 })
                 .collect()
-        })
-        .unwrap_or_default();
+        });
     let eligible = entries
         .iter()
         .filter(|entry| {
