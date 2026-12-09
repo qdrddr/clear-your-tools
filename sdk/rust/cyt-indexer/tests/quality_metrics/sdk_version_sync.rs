@@ -36,12 +36,16 @@ fn read_version_from_json(path: &PathBuf) -> Option<String> {
 #[test]
 fn rust_cargo_version_matches_python_and_typescript_sdks() -> Result<(), String> {
     let root = repo_root()?;
-    let rust_version = env!("CARGO_PKG_VERSION");
+    // Read declared manifest versions (not env!("CARGO_PKG_VERSION")) so parallel lanes
+    // that execute prebuilt test binaries still validate the repo, not stale embeds.
+    let rust_version =
+        read_version_from_toml(&root.join("sdk/rust/cyt-indexer/Cargo.toml"), "version")
+            .ok_or_else(|| "sdk/rust/cyt-indexer/Cargo.toml version".to_string())?;
     let python_version = read_version_from_toml(&root.join("sdk/python/pyproject.toml"), "version")
         .ok_or_else(|| "sdk/python/pyproject.toml version".to_string())?;
     let typescript_version = read_version_from_json(&root.join("sdk/typescript/package.json"))
         .ok_or_else(|| "typescript version".to_string())?;
-    assert_eq!(rust_version, python_version.as_str());
-    assert_eq!(rust_version, typescript_version.as_str());
+    assert_eq!(rust_version, python_version);
+    assert_eq!(rust_version, typescript_version);
     Ok(())
 }

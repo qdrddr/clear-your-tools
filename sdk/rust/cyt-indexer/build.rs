@@ -5,6 +5,7 @@ const HEADER_NAME: &str = "cyt_indexer.h";
 const WRITE_HEADER_ENV: &str = "CYT_WRITE_HEADER";
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=Cargo.toml");
     if std::env::var("CARGO_FEATURE_NODE").is_ok() {
         napi_build::setup();
     }
