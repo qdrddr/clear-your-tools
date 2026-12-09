@@ -549,7 +549,11 @@ def is_hook_shell_wrapper_command(command: str) -> bool:
 
 def infer_hook_wrapper_mode_from_command(command: str) -> Literal["dev", "installed"] | None:
     """Return wrapper mode inferred from a hook shell wrapper command path."""
-    name = Path(unquote_hook_command(command)).name.casefold()
+    raw = unquote_hook_command(command)
+    if raw.casefold().endswith(".cmd"):
+        name = _windows_cmd_basename(raw)
+    else:
+        name = Path(raw).name.casefold()
     dev_names = {
         UNIX_CLIENT_DEV_WRAPPER.casefold(),
         UNIX_DAEMON_START_DEV_WRAPPER.casefold(),
