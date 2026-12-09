@@ -394,6 +394,20 @@ def test_find_cursor_falls_back_to_posix_install_dirs(
         if macos
         else home / ".local" / "bin"
     )
+    if macos:
+        system_bin = Path("/Applications") / bin_dir.relative_to(home / "Applications")
+        real_candidate_dirs = cursor_launch._cursor_candidate_dirs
+
+        def _candidate_dirs_without_system() -> tuple[Path, ...]:
+            return tuple(
+                directory for directory in real_candidate_dirs() if directory != system_bin
+            )
+
+        monkeypatch.setattr(
+            cursor_launch,
+            "_cursor_candidate_dirs",
+            _candidate_dirs_without_system,
+        )
     exe = _make_executable(bin_dir / "cursor")
     assert Path(cursor_launch.find_cursor()) == exe
 

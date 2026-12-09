@@ -19,10 +19,8 @@ REPO_ROOT = HOOK_DIR.parents[2]
 _SIDECAR = {"mode": "tool", "package": "pkg-x", "executable": "exe-y"}
 
 
-def _git_bash() -> str | None:
-    """Git's bash on Windows (not the WSL launcher in System32); plain bash elsewhere."""
-    if sys.platform != "win32":
-        return shutil.which("bash")
+def _git_bash_windows() -> str | None:
+    """Git for Windows bash.exe (not the WSL launcher in System32)."""
     git = shutil.which("git")
     if git is None:
         return None
@@ -33,6 +31,12 @@ def _git_bash() -> str | None:
         if candidate.is_file():
             return str(candidate)
     return None
+
+
+def _git_bash() -> str | None:
+    if sys.platform == "win32":
+        return _git_bash_windows()
+    return shutil.which("bash")
 
 
 def _powershell() -> str | None:
