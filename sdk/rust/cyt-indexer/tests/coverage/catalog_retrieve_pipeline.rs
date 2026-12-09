@@ -41,7 +41,7 @@ fn build_score_and_diff_removed_chunks() -> Result<(), String> {
         .get("json")
         .and_then(serde_json::Value::as_array)
         .ok_or_else(|| "expected json survivor entries".to_string())?;
-    assert!(!json_entries.is_empty());
+    assert_ne!(json_entries.len(), 0);
 
     let full = resolve_build_catalog(&build_catalog, &survivor);
     let pruned_survivor = json!({

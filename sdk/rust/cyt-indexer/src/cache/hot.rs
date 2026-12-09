@@ -119,9 +119,7 @@ fn merged_doc_key(entry_dir: &Path, chunk_variant: Option<&Path>) -> String {
     format!(
         "{}|{}",
         entry_dir.display(),
-        chunk_variant
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
+        chunk_variant.map_or_default(|p| p.display().to_string())
     )
 }
 
@@ -130,9 +128,7 @@ fn skills_index_key(entry_dir: &Path, doc_id: &str, chunk_variant: Option<&Path>
         "{}|{}|{}",
         entry_dir.display(),
         doc_id,
-        chunk_variant
-            .map(|p| p.display().to_string())
-            .unwrap_or_default()
+        chunk_variant.map_or_default(|p| p.display().to_string())
     )
 }
 

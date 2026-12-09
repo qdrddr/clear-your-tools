@@ -101,8 +101,7 @@ fn tool_id_from_entry(entry: &Value) -> String {
 fn enums_for_entry(entry: &Value) -> Vec<Value> {
     entry
         .pointer("/full_schema/inputSchema")
-        .map(collect_enums)
-        .unwrap_or_default()
+        .map_or_default(collect_enums)
 }
 
 fn build_index_for_entry(entry: &Value) -> CatalogIndex {
