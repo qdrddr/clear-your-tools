@@ -136,12 +136,11 @@ fn process_groups_from_policy_json(policy: &Value) -> ProcessGroupsOptions {
         policy
             .get("prune_optional_tools")
             .and_then(|v| v.as_array())
-            .map(|arr| {
+            .map_or_default(|arr| {
                 arr.iter()
                     .filter_map(|item| item.as_str().map(str::to_string))
                     .collect::<Vec<_>>()
-            })
-            .unwrap_or_default(),
+            }),
     );
 
     let system_preserve = policy.get("system_preserve").and_then(|v| {

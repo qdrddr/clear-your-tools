@@ -181,15 +181,12 @@ pub unsafe extern "C" fn cyt_recompose_and_retrieve_tools(
             Some(unsafe { parse_json_cstr(pinned_json, "pinned_json")? })
         };
         let pipeline_val = unsafe { parse_json_cstr(pipeline_json, "pipeline_json")? };
-        let pipeline: Vec<String> = pipeline_val
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let pipeline: Vec<String> = pipeline_val.as_array().map_or_default(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        });
         let scoring = parse_ctx_json(scoring_ctx_json)?;
         let output = parse_ctx_json(output_ctx_json)?;
         let index = catalog_index_from_value(&index_val);
