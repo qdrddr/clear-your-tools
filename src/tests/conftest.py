@@ -700,6 +700,15 @@ def _isolate_hook_catalog_state(
 
 
 @pytest.fixture(autouse=True)
+def _reset_tier_flush_scheduler_between_tests() -> Iterator[None]:
+    """Keep the tier disk-flush daemon from leaking across unit tests."""
+    yield
+    from cyt.tiers.flush_scheduler import reset_tier_flush_scheduler_for_tests
+
+    reset_tier_flush_scheduler_for_tests()
+
+
+@pytest.fixture(autouse=True)
 def _block_cyt_runtime_spawns_unless_enabled(
     request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,

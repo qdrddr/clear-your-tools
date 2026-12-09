@@ -190,22 +190,41 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
 
+      - name: Ensure GNU Bash (macOS)
+        if: runner.os == 'macOS'
+        run: bash scripts/ci/ensure-gnu-bash.sh
+
       - name: Install dependencies
-        run: uv sync --all-extras --group dev --group test --locked
+        shell: bash
+        run: |
+          if [[ "${{ matrix.runner }}" == "windows-11-arm" ]]; then
+            # cryptography 50.0.2 has no win_arm64 wheel; sync runtime deps only.
+            UV_NO_DEFAULT_GROUPS=true uv sync --locked
+          else
+            uv sync --all-extras --group dev --group test --locked
+          fi
 
       - name: Verify cyt-indexer-sdk import
+        if: matrix.runner != 'windows-11-arm'
         run: uv run python -c "from cyt_indexer._native import build_catalog_index; assert callable(build_catalog_index)"
 
       - name: Pytest (unit)
+        if: matrix.runner != 'windows-11-arm'
         run: bash scripts/local/tests/pytest-category.sh unit
 
       - name: Pytest (gherkin unit)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.runner != 'windows-11-arm' }}
         run: bash scripts/local/tests/pytest-category.sh gherkin-unit
 
       - name: Pytest (sdk/python unit)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.runner != 'windows-11-arm' }}
         run: bash scripts/local/tests/pytest-sdk-python.sh
+
+      - name: Note (Windows ARM64)
+        if: matrix.runner == 'windows-11-arm'
+        run: |
+          echo "Windows ARM64: dev/test groups skipped (no cryptography win_arm64 wheel)."
+          echo "Python unit and SDK suites run on Linux x64, Linux arm64, macOS arm64, and Windows x64."
 
   security:
     # Mirrors the supply-chain / secret-scanning gates from .pre-commit-config.yaml so a

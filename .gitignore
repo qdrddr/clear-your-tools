@@ -201,3 +201,4 @@ prek-loop-output*.txt
 .grok/
 skills-lock.json
 CONFIGURATION-OVERVIEW.md
+clear-your-tools.code-workspace

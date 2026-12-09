@@ -31,4 +31,6 @@ if [[ "${CYT_PREK_VERBOSE_PYTEST:-}${CYT_PREK_PARALLEL_LOG:-}" == *1* ]]; then
 fi
 # SDK tests run in an isolated uv project without pytest-xdist; parallel sharding
 # is handled by prek-loop-py-parallel.sh groups, not in-process -n auto here.
-exec env -u CARGO_TARGET_DIR uv run --no-sync --with pytest pytest tests/unit "${PYTEST_VERBOSE_ARGS[@]}" "$@"
+exec env -u CARGO_TARGET_DIR uv run --no-sync --with pytest pytest tests/unit \
+	${PYTEST_VERBOSE_ARGS[@]+"${PYTEST_VERBOSE_ARGS[@]}"} \
+	"$@"
