@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -44,6 +46,12 @@ def _isolated_oauth_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
     cyt_oauth.reset_caches_for_tests()
     yield state
     cyt_oauth.reset_caches_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _oauth_unit_tests_use_simulated_browser(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux CI has no DISPLAY; interactive tests drive login via patched webbrowser.open."""
+    monkeypatch.setattr(cyt_oauth, "browser_available", lambda: True)
 
 
 class FakeAuthServer:
@@ -141,9 +149,18 @@ def _browser_that_completes_login(
         redirect = f"{params['redirect_uri'][0]}?code={code}&state={params['state'][0]}"
 
         def _hit() -> None:
-            # Raises if the listener is not accepting yet: it must be bound before we open.
-            with urllib.request.urlopen(redirect, timeout=10) as response:
-                response.read()
+            deadline = time.monotonic() + cyt_oauth._LISTENER_START_TIMEOUT + 5.0
+            last_error: BaseException | None = None
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(redirect, timeout=2) as response:
+                        response.read()
+                    return
+                except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                    last_error = exc
+                    time.sleep(0.05)
+            if last_error is not None:
+                raise last_error
 
         threading.Thread(target=_hit, daemon=True).start()
         return True
