@@ -455,7 +455,9 @@ async def test_http_frontend_enables_host_origin_protection(tmp_path: Path) -> N
     server = AsyncMock()
     server.run_http_async = AsyncMock(return_value=None)
     await run_http(server, RuntimeToolCache(), _config({}, tmp_path))
-    kwargs = server.run_http_async.await_args.kwargs
+    await_args = server.run_http_async.await_args
+    assert await_args is not None
+    kwargs = await_args.kwargs
     assert kwargs["host_origin_protection"] is True
     assert set(kwargs["allowed_hosts"]) == {"127.0.0.1", "localhost", "[::1]"}
     assert http_allowed_hosts("0.0.0.0") == ["0.0.0.0"]
