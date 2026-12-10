@@ -121,8 +121,12 @@ jobs:
       - name: Render manifests
         run: sdk/e2e/scripts/render-manifests.sh
 
-      - name: Wait for npm
-        continue-on-error: true
+      - name: Wait for npm publish workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash sdk/e2e/scripts/wait-sibling-workflow.sh publish-npm-sdk.yml
+
+      - name: Wait for npm registry
         run: sdk/e2e/scripts/wait-registry.sh npm
 
       - name: Test published npm package

@@ -62,7 +62,8 @@ export CYT_RELEASE_VERSION=0.1.10   # or TAG=v0.1.10
 ```
 
 Low-level registry polling: [`scripts/wait-registry.sh`](scripts/wait-registry.sh) targets `crate`, `pypi-sdk`,
-`pypi-app`, `npm`, `tag`. Set `SKIP_REGISTRY_WAIT=1` to skip waits in `run-local.sh`, `run-all.sh`, or `run-target.sh`.
+`pypi-app`, `npm`, `tag`, `release-assets` (C FFI tarballs on GitHub Release `vX.Y.Z`; same matrix as `publish-c-ffi.yml`).
+Set `SKIP_REGISTRY_WAIT=1` to skip waits in `run-local.sh`, `run-all.sh`, or `run-target.sh`.
 
 ## Go/C staging
 

@@ -66,10 +66,11 @@ release_has_ffi_assets() {
 	local url="https://api.github.com/repos/${slug}/releases/tags/${tag}"
 	local json
 	json="$(curl -fsSL "$url")"
+	# Must match assets uploaded by .github/workflows/publish-c-ffi.yml (Intel macOS not built in CI).
 	local expected=(
 		cyt-indexer-ffi-x86_64-unknown-linux-gnu.tar.gz
 		cyt-indexer-ffi-aarch64-unknown-linux-gnu.tar.gz
-		cyt-indexer-ffi-x86_64-apple-darwin.tar.gz
+		# cyt-indexer-ffi-x86_64-apple-darwin.tar.gz
 		cyt-indexer-ffi-aarch64-apple-darwin.tar.gz
 		cyt-indexer-ffi-x86_64-pc-windows-msvc.tar.gz
 		cyt-indexer-ffi-aarch64-pc-windows-msvc.tar.gz

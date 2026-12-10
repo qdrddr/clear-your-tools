@@ -722,6 +722,7 @@ def _block_cyt_runtime_spawns_unless_enabled(
         return
 
     import cyt.hook.daemon as hook_daemon
+    import cyt.hook.daemon_client as daemon_client
     import cyt.launch.proxy_guard as proxy_guard
 
     def blocked_hook_spawn(**kwargs: object) -> object:
@@ -732,6 +733,9 @@ def _block_cyt_runtime_spawns_unless_enabled(
 
     monkeypatch.setattr(hook_daemon, "_spawn_hook_server", blocked_hook_spawn)
     monkeypatch.setattr(proxy_guard, "_spawn_proxy", blocked_proxy_spawn)
+    # A live hook daemon on the developer machine must not repopulate the in-memory
+    # catalog registry during hydrate_catalog_registry_for_read() in unit tests.
+    monkeypatch.setattr(daemon_client, "resolve_hook_path", lambda _path: None)
     yield
 
 
